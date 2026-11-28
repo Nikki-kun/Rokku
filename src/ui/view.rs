@@ -413,18 +413,7 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
             .style(|theme| themed_text(theme, TEXT_MUTED))
             .into()
         } else {
-            Scrollable::new(
-                Container::new(chart_dashboard::dashboard(app))
-                    .width(Length::Fill)
-                    .padding(iced::Padding {
-                        top: 0.0,
-                        right: 16.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    }),
-            )
-            .height(Length::Fill)
-            .into()
+            chart_dashboard::dashboard(app)
         }
     } else {
         text(app.settings.language.text(

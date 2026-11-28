@@ -1,22 +1,26 @@
 use iced::{
-    mouse,
+    mouse, touch,
     widget::{
-        button, column, mouse_area, responsive, row, text, tooltip, Column, Container, Space,
+        button, canvas, column, mouse_area, responsive, row, scrollable, stack, text, tooltip,
+        Column, Container, Scrollable, Space,
     },
-    Alignment, Element, Length,
+    Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme,
 };
 use iced_fonts::{nerd::Nerd, NERD_FONT};
 use plotters_iced::ChartWidget;
 
-use crate::app::{App, ChartQuery, Message};
+use crate::app::{App, ChartQuery, Message, CHARTS_SCROLL_RIGHT_PADDING};
 use crate::chart::{plot_insets, LogChart};
-use crate::chart_layout::{ChartLayout, CHART_CARD_PADDING, CHART_SPACING};
+use crate::chart_layout::{
+    ChartLayout, SplitBounds, SplitPath, SplitSide, CHART_CARD_PADDING, CHART_SPACING,
+};
 use crate::ui::{
     chart_card_container, chart_remove_button, themed_container, themed_text, ACCENT_COLOR,
     TEXT_ERROR, TEXT_INFO, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 const PLOT_HEIGHT: f32 = 300.0;
+const LABEL_HEIGHT: f32 = 18.0;
 
 pub(super) fn dashboard(app: &App) -> Element<'_, Message> {
     let cursor = app.cursor_time.unwrap_or(0.0);
@@ -25,13 +29,36 @@ pub(super) fn dashboard(app: &App) -> Element<'_, Message> {
         .iter()
         .map(|field| (field.as_str(), app.chart_sample(field, cursor)))
         .collect();
-    Column::with_children(
-        app.chart_layout
-            .iter()
-            .map(|node| layout_node(app, node, &values)),
-    )
-    .spacing(CHART_SPACING)
-    .width(Length::Fill)
+    responsive(move |size| {
+        let viewport_width = (size.width - CHARTS_SCROLL_RIGHT_PADDING).max(0.0);
+        let width = ChartLayout::dashboard_width(&app.chart_layout, viewport_width);
+        let charts =
+            Column::with_children(app.chart_layout.iter().enumerate().map(|(row, node)| {
+                let path = SplitPath {
+                    row,
+                    sides: Vec::new(),
+                };
+                layout_node(app, node, &values, width, &path)
+            }))
+            .spacing(CHART_SPACING)
+            .width(width);
+        Scrollable::new(Container::new(charts).padding(iced::Padding {
+            right: CHARTS_SCROLL_RIGHT_PADDING,
+            bottom: if width > viewport_width {
+                CHARTS_SCROLL_RIGHT_PADDING
+            } else {
+                0.0
+            },
+            ..iced::Padding::ZERO
+        }))
+        .direction(scrollable::Direction::Both {
+            vertical: scrollable::Scrollbar::default(),
+            horizontal: scrollable::Scrollbar::default(),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    })
     .into()
 }
 
@@ -39,16 +66,144 @@ fn layout_node<'a>(
     app: &'a App,
     node: &'a ChartLayout,
     values: &[(&'a str, Option<f64>)],
+    width: f32,
+    path: &SplitPath,
 ) -> Element<'a, Message> {
     match node {
         ChartLayout::Chart(field) => chart_card(app, field, values),
-        ChartLayout::Split(left, right) => row![
-            layout_node(app, left, values),
-            layout_node(app, right, values)
-        ]
-        .spacing(CHART_SPACING)
-        .width(Length::Fill)
-        .into(),
+        ChartLayout::Split { left, right, ratio } => {
+            let bounds = SplitBounds::new(width, left, right);
+            let resize = app
+                .chart_resize
+                .as_ref()
+                .filter(|resize| &resize.path == path);
+            let (left_width, right_width) =
+                bounds.widths(resize.map_or(*ratio, |resize| resize.ratio));
+            let left = layout_node(app, left, values, left_width, &path.child(SplitSide::Left));
+            let right = layout_node(
+                app,
+                right,
+                values,
+                right_width,
+                &path.child(SplitSide::Right),
+            );
+            let divider = canvas(Divider {
+                path: path.clone(),
+                bounds,
+                ratio: *ratio,
+                active: resize.is_some(),
+                enabled: bounds.can_resize()
+                    && app.chart_resize.is_none()
+                    && app.chart_drag.is_none(),
+            })
+            .width(CHART_SPACING)
+            .height(PLOT_HEIGHT + CHART_CARD_PADDING * 2.0 + 32.0);
+            row![
+                Container::new(left).width(left_width),
+                divider,
+                Container::new(right).width(right_width),
+            ]
+            .width(Length::Fill)
+            .into()
+        }
+    }
+}
+
+struct Divider {
+    path: SplitPath,
+    bounds: SplitBounds,
+    ratio: f32,
+    active: bool,
+    enabled: bool,
+}
+
+impl canvas::Program<Message> for Divider {
+    type State = ();
+
+    fn update(
+        &self,
+        _state: &mut (),
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (canvas::event::Status, Option<Message>) {
+        use canvas::{event::Status, Event};
+        let message = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+                if self.enabled =>
+            {
+                cursor
+                    .position_over(bounds)
+                    .map(|point| Message::ChartResizeStarted {
+                        path: self.path.clone(),
+                        bounds: self.bounds,
+                        pointer_x: point.x,
+                        ratio: self.ratio,
+                    })
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+            | Event::Touch(touch::Event::FingerMoved { .. })
+                if self.active =>
+            {
+                // The scrollable translates the cursor into content coordinates.
+                cursor
+                    .position()
+                    .map(|point| Message::ChartResizeMoved(point.x))
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) if self.active => {
+                return (Status::Captured, None);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. })
+                if self.active =>
+            {
+                Some(Message::ChartPointerReleased)
+            }
+            _ => None,
+        };
+        let status = if message.is_some() {
+            Status::Captured
+        } else {
+            Status::Ignored
+        };
+        (status, message)
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &(),
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.active || (self.enabled && cursor.is_over(bounds)) {
+            mouse::Interaction::ResizingHorizontally
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let palette = theme.extended_palette();
+        let (width, color) = if self.active || (self.enabled && cursor.is_over(bounds)) {
+            (2.0, palette.primary.strong.color)
+        } else {
+            (1.0, palette.background.strong.color)
+        };
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(
+            Point::new((bounds.width - width) * 0.5, 8.0),
+            Size::new(width, bounds.height - 16.0),
+            color,
+        );
+        vec![frame.into_geometry()]
     }
 }
 
@@ -58,6 +213,7 @@ fn chart_card<'a>(
     values: &[(&'a str, Option<f64>)],
 ) -> Element<'a, Message> {
     let dragging = app.chart_drag.is_some();
+    let chart_interaction_locked = dragging || app.chart_resize.is_some();
     let is_source = app.chart_drag.as_deref() == Some(field);
     let is_target = app.chart_drop_target.as_deref() == Some(field);
     let index = app.active_charts.iter().position(|param| param == field);
@@ -73,8 +229,8 @@ fn chart_card<'a>(
         )
         .padding([6, 4]),
     );
-    let handle: Element<'_, Message> = if dragging {
-        handle.interaction(mouse::Interaction::Grabbing).into()
+    let handle: Element<'_, Message> = if chart_interaction_locked {
+        handle.into()
     } else {
         tooltip(
             handle
@@ -95,17 +251,17 @@ fn chart_card<'a>(
     };
     let title = row![
         handle,
-        text(field)
-            .width(Length::Fill)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .size(14)
-            .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+        single_line_label(field, 14, TEXT_PRIMARY),
         button(
             text(iced_fonts::nerd::icon_to_string(Nerd::TrashCan))
                 .font(NERD_FONT)
                 .size(14)
         )
-        .on_press_maybe(index.filter(|_| !dragging).map(Message::RemoveChart))
+        .on_press_maybe(
+            index
+                .filter(|_| !chart_interaction_locked)
+                .map(Message::RemoveChart)
+        )
         .style(chart_remove_button)
         .padding([6, 8]),
     ]
@@ -115,29 +271,9 @@ fn chart_card<'a>(
     let mut content = column![title].spacing(12);
     if let Some(query) = app.chart_query(field) {
         let (points, error) = app.chart_display(field, query);
-        if let Some(error) = error {
-            content = content.push(
-                text(error)
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_ERROR)),
-            );
-        } else if points.is_none() {
-            content = content.push(
-                text(
-                    app.settings
-                        .language
-                        .text("Loading chart data…", "Загрузка данных графика…"),
-                )
-                .size(12)
-                .style(|theme| themed_text(theme, TEXT_MUTED)),
-            );
-        }
         let cursor = app.cursor_time.unwrap_or(0.0);
         let values = values.to_vec();
         let plot = responsive(move |size| {
-            if size.width < 2.0 {
-                return Space::new(Length::Fill, PLOT_HEIGHT).into();
-            }
             let chart = ChartWidget::new(LogChart::new(
                 points.cloned().unwrap_or_default(),
                 index.unwrap_or_default(),
@@ -146,7 +282,7 @@ fn chart_card<'a>(
                 size.width,
             ))
             .height(Length::Fixed(PLOT_HEIGHT));
-            if dragging {
+            if chart_interaction_locked {
                 return chart.into();
             }
             tooltip(
@@ -165,7 +301,17 @@ fn chart_card<'a>(
             .snap_within_viewport(true)
             .into()
         });
-        content = content.push(Container::new(plot).height(PLOT_HEIGHT));
+        let mut plot_with_status = stack![Container::new(plot).height(PLOT_HEIGHT)];
+        if let Some(error) = error {
+            plot_with_status = plot_with_status.push(single_line_label(error, 12, TEXT_ERROR));
+        } else if points.is_none() {
+            let loading = app
+                .settings
+                .language
+                .text("Loading chart data…", "Загрузка данных графика…");
+            plot_with_status = plot_with_status.push(single_line_label(loading, 12, TEXT_MUTED));
+        }
+        content = content.push(plot_with_status);
     }
 
     let card = Container::new(content.padding(CHART_CARD_PADDING))
@@ -189,6 +335,19 @@ fn chart_card<'a>(
     } else {
         card.into()
     }
+}
+
+fn single_line_label<'a>(label: &'a str, size: u16, color: (u8, u8, u8)) -> Container<'a, Message> {
+    Container::new(
+        text(label)
+            .width(Length::Fill)
+            .height(LABEL_HEIGHT)
+            .size(size)
+            .style(move |theme| themed_text(theme, color)),
+    )
+    .width(Length::Fill)
+    .height(LABEL_HEIGHT)
+    .clip(true)
 }
 
 fn chart_pointer_moved(app: &App, field: &str, query: ChartQuery, width: f32, x: f32) -> Message {

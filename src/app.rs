@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use iced::{event, keyboard, mouse, window, Subscription, Task};
 
-use crate::chart_layout::{ChartLayout, CHART_CARD_PADDING, CHART_SPACING};
+use crate::chart_layout::{ChartLayout, ChartResize, SplitBounds, SplitPath, CHART_CARD_PADDING};
 use crate::config::{self, AppConfig, LocalProfile};
 use crate::language::{localized_format, Language};
 use crate::table::{self, Attachment, RecordId, TableOption, TableRows};
@@ -25,7 +25,7 @@ const PARAMS_PANEL_WIDTH: f32 = 280.0;
 const DATA_PANEL_SPACER: f32 = 24.0;
 const DATA_PANEL_SPACING: f32 = 10.0;
 const CHARTS_COLUMN_PADDING: f32 = 20.0;
-const CHARTS_SCROLL_RIGHT_PADDING: f32 = 16.0;
+pub const CHARTS_SCROLL_RIGHT_PADDING: f32 = 16.0;
 const SCROLLBAR_COMPENSATION: f32 = 12.0;
 
 fn compute_chart_widget_width(window_width: f32) -> f32 {
@@ -64,6 +64,13 @@ pub enum Message {
     ChartDragEntered(String),
     ChartDragLeft(String),
     ChartDroppedOn(String),
+    ChartResizeStarted {
+        path: SplitPath,
+        bounds: SplitBounds,
+        pointer_x: f32,
+        ratio: f32,
+    },
+    ChartResizeMoved(f32),
     ChartPointerReleased,
     SetCursorTime(f64),
     WindowResized((iced::window::Id, iced::Size)),
@@ -175,6 +182,7 @@ pub struct App {
     pub chart_layout: Vec<ChartLayout>,
     pub chart_drag: Option<String>,
     pub chart_drop_target: Option<String>,
+    pub chart_resize: Option<ChartResize>,
     pub chart_zoom: HashMap<String, (f64, f64)>,
     pub chart_pan_state: Option<(String, Option<f32>)>,
     pub cursor_time: Option<f64>,
@@ -600,6 +608,7 @@ impl App {
             chart_layout: Vec::new(),
             chart_drag: None,
             chart_drop_target: None,
+            chart_resize: None,
             chart_zoom: HashMap::new(),
             chart_pan_state: None,
             cursor_time: None,
@@ -761,9 +770,10 @@ impl App {
             .get(field)
             .copied()
             .or_else(|| Self::chart_time_range(source, field))?;
-        let depth = ChartLayout::depth_in(&self.chart_layout, field).unwrap_or(0);
-        let card_width = self.chart_width + CHART_CARD_PADDING * 2.0;
-        let card_width = (0..depth).fold(card_width, |width, _| (width - CHART_SPACING) / 2.0);
+        let card_width =
+            ChartLayout::dashboard_width(&self.chart_layout, self.chart_width + CHART_CARD_PADDING * 2.0);
+        let card_width =
+            ChartLayout::card_width_in(&self.chart_layout, field, card_width).unwrap_or(card_width);
         let width = (card_width - CHART_CARD_PADDING * 2.0).max(1.0);
         // A few pixels of resizing do not merit a new downsampling pass.
         let width = (width as usize).div_ceil(128).saturating_mul(128);
@@ -778,6 +788,7 @@ impl App {
     fn cancel_chart_interaction(&mut self) {
         self.chart_drag = None;
         self.chart_drop_target = None;
+        self.chart_resize = None;
         self.chart_pan_state = None;
     }
 
@@ -918,7 +929,10 @@ impl App {
                 Task::none()
             }
             Message::ChartDragStart(param) => {
-                if state.active_charts.contains(&param) && state.chart_drag.is_none() {
+                if state.active_charts.contains(&param)
+                    && state.chart_drag.is_none()
+                    && state.chart_resize.is_none()
+                {
                     state.cancel_chart_interaction();
                     state.chart_drag = Some(param);
                 }
@@ -946,8 +960,36 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ChartResizeStarted {
+                path,
+                bounds,
+                pointer_x,
+                ratio,
+            } => {
+                if bounds.can_resize() && state.chart_drag.is_none() && state.chart_resize.is_none() {
+                    state.cancel_chart_interaction();
+                    state.chart_resize = Some(ChartResize::new(path, bounds, pointer_x, ratio));
+                }
+                Task::none()
+            }
+            Message::ChartResizeMoved(x) => {
+                if let Some(resize) = &mut state.chart_resize {
+                    resize.move_to(x);
+                }
+                Task::none()
+            }
             Message::ChartPointerReleased => {
+                let resize = state.chart_resize.take();
                 state.cancel_chart_interaction();
+                if let Some(resize) = resize {
+                    if ChartLayout::set_split_ratio(
+                        &mut state.chart_layout,
+                        &resize.path,
+                        resize.ratio,
+                    ) {
+                        return state.refresh_charts();
+                    }
+                }
                 Task::none()
             }
             Message::SetCursorTime(t) => {
@@ -955,7 +997,11 @@ impl App {
                 Task::none()
             }
             Message::WindowResized((_, size)) => {
-                state.chart_width = compute_chart_widget_width(size.width);
+                let width = compute_chart_widget_width(size.width);
+                if state.chart_width != width {
+                    state.chart_resize = None;
+                }
+                state.chart_width = width;
                 state.refresh_charts()
             }
             Message::ParamSearchChanged(s) => {
@@ -1360,7 +1406,7 @@ impl App {
                 state.save_settings()
             }
             Message::EscapeToWelcome => {
-                let was_dragging = state.chart_drag.is_some();
+                let was_dragging = state.chart_drag.is_some() || state.chart_resize.is_some();
                 state.cancel_chart_interaction();
                 if was_dragging {
                     return Task::none();
@@ -1482,7 +1528,11 @@ mod tests {
         use ChartLayout::{Chart, Split};
 
         let chart = |field: &str| Chart(field.into());
-        let split = |left, right| Split(Box::new(left), Box::new(right));
+        let split = |left, right| Split {
+            left: Box::new(left),
+            right: Box::new(right),
+            ratio: 0.5,
+        };
         let mut app = app();
         app.records = Some(Arc::<ParsedLog>::default());
         app.settings.max_chart_points = 5_000;
@@ -1532,6 +1582,77 @@ mod tests {
         );
         assert!(app.chart_drag.is_none());
         assert!(app.chart_drop_target.is_none());
+    }
+
+    #[test]
+    fn chart_divider_previews_and_commits_only_the_selected_split() {
+        use crate::chart_layout::{SplitSide, MIN_CARD_WIDTH};
+
+        let mut app = app();
+        app.records = Some(Arc::<ParsedLog>::default());
+        app.settings.max_chart_points = 5_000;
+        let _ = App::update(
+            &mut app,
+            Message::WindowResized((
+                window::Id::unique(),
+                iced::Size::new(2_000.0, 900.0),
+            )),
+        );
+        for field in ["A", "B", "C"] {
+            app.chart_zoom.insert(field.into(), (0.0, 100.0));
+            let _ = App::update(&mut app, Message::AddChart(field.into()));
+        }
+        for (source, target) in [("B", "A"), ("C", "B")] {
+            let _ = App::update(&mut app, Message::ChartDragStart(source.into()));
+            let _ = App::update(&mut app, Message::ChartDroppedOn(target.into()));
+        }
+        let original_a = app.chart_query("A").unwrap();
+        let original_b = app.chart_query("B").unwrap();
+        let original_c = app.chart_query("C").unwrap();
+        let _ = App::update(&mut app, Message::SetCursorTime(20.0));
+        let ChartLayout::Split { left, right, ratio } = &app.chart_layout[0] else {
+            panic!("Expected two side-by-side regions");
+        };
+        let (_, width) =
+            SplitBounds::new(app.chart_width + 2.0 * CHART_CARD_PADDING, left, right).widths(*ratio);
+        let ChartLayout::Split { left, right, ratio } = &**right else {
+            panic!("Expected a nested split");
+        };
+        let bounds = SplitBounds::new(width, left, right);
+        let start = Message::ChartResizeStarted {
+            path: SplitPath {
+                row: 0,
+                sides: vec![SplitSide::Right],
+            },
+            bounds,
+            pointer_x: 400.0,
+            ratio: *ratio,
+        };
+
+        let _ = App::update(&mut app, start.clone());
+        let _ = App::update(&mut app, Message::ChartResizeMoved(260.0));
+        let preview_ratio = app.chart_resize.as_ref().unwrap().ratio;
+        let (left, right) = bounds.widths(preview_ratio);
+        assert!((right - left - 280.0).abs() < 0.001);
+        assert_eq!(app.chart_query("B"), Some(original_b));
+
+        let _ = App::update(&mut app, Message::ChartResizeMoved(-10_000.0));
+        let preview_ratio = app.chart_resize.as_ref().unwrap().ratio;
+        let (left, _) = bounds.widths(preview_ratio);
+        assert!((left - MIN_CARD_WIDTH).abs() < 0.001);
+
+        let _ = App::update(&mut app, Message::EscapeToWelcome);
+        assert!(app.chart_resize.is_none());
+        assert_eq!(app.chart_query("B"), Some(original_b));
+
+        let _ = App::update(&mut app, start);
+        let _ = App::update(&mut app, Message::ChartResizeMoved(260.0));
+        let _ = App::update(&mut app, Message::ChartPointerReleased);
+        assert!(app.chart_resize.is_none());
+        assert_eq!(app.chart_query("A"), Some(original_a));
+        assert!(app.chart_query("B").unwrap().limit < original_b.limit);
+        assert!(app.chart_query("C").unwrap().limit > original_c.limit);
+        assert_eq!(app.cursor_time, Some(20.0));
     }
 
     #[test]
