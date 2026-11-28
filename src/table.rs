@@ -1,8 +1,11 @@
 use crate::language::Language;
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+pub type TableRows = HashMap<TableId, Vec<TableRow>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TableId {
@@ -41,14 +44,171 @@ pub struct TableSchema {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableRow {
+    #[serde(default)]
+    pub id: RecordId,
     pub cells: HashMap<String, String>,
-    pub files: Vec<String>,
+    #[serde(default, deserialize_with = "read_attachments")]
+    pub files: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: RecordId,
+    pub local_path: PathBuf,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RecordId(u128);
+
+impl RecordId {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self(crate::storage::random_id()?))
+    }
+
+    pub fn reference(self) -> String {
+        format!("id:{}", String::from(self))
+    }
+}
+
+impl From<RecordId> for String {
+    fn from(id: RecordId) -> Self {
+        format!("{:032x}", id.0)
+    }
+}
+
+impl TryFrom<String> for RecordId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() != 32 {
+            return Err("invalid record ID");
+        }
+        u128::from_str_radix(&value, 16)
+            .map(Self)
+            .map_err(|_| "invalid record ID")
+    }
+}
+
+fn read_attachments<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Attachment>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredAttachment {
+        Current(Attachment),
+        Legacy(PathBuf),
+    }
+    Ok(Vec::<StoredAttachment>::deserialize(deserializer)?
+        .into_iter()
+        .map(|attachment| match attachment {
+            StoredAttachment::Current(attachment) => attachment,
+            StoredAttachment::Legacy(local_path) => Attachment {
+                id: RecordId::default(),
+                local_path,
+            },
+        })
+        .collect())
+}
+
+fn migrate_ids(tables: &mut TableRows) -> std::io::Result<bool> {
+    let mut changed = false;
+    for row in tables.values_mut().flatten() {
+        for id in std::iter::once(&mut row.id).chain(row.files.iter_mut().map(|file| &mut file.id))
+        {
+            if *id == RecordId::default() {
+                *id = RecordId::new()?;
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+pub fn decode_tables(raw: &str) -> anyhow::Result<(TableRows, bool)> {
+    let mut tables: TableRows = serde_json::from_str(raw)?;
+    let changed = migrate_ids(&mut tables)?;
+    if changed {
+        let mut references = HashMap::new();
+        for (&table, rows) in &tables {
+            let mut result = HashMap::new();
+            for (index, row) in rows.iter().enumerate() {
+                let label = reference_label(table, row, index, Language::Russian);
+                result
+                    .entry(label)
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(row.id));
+            }
+            references.insert(table, result);
+        }
+        for (&table, rows) in &mut tables {
+            for column in table_schema(table).columns {
+                let Some(aliases) = column.reference.and_then(|table| references.get(&table))
+                else {
+                    continue;
+                };
+                for value in rows
+                    .iter_mut()
+                    .filter_map(|row| row.cells.get_mut(column.name))
+                {
+                    if let Some(Some(id)) = aliases.get(value) {
+                        *value = id.reference();
+                    }
+                }
+            }
+        }
+    }
+    Ok((tables, changed))
+}
+
+pub fn reference_options(
+    tables: &TableRows,
+    table: TableId,
+    language: Language,
+) -> Vec<TableOption> {
+    tables
+        .get(&table)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, row)| TableOption {
+            value: row.id.reference(),
+            label: reference_label(table, row, index, language),
+        })
+        .collect()
+}
+
+fn reference_label(table: TableId, row: &TableRow, index: usize, language: Language) -> String {
+    let fallback = |english, russian| format!("{} {}", language.text(english, russian), index + 1);
+    let cell = |name| {
+        row.cells
+            .get(name)
+            .filter(|value| !value.trim().is_empty())
+            .map(String::as_str)
+    };
+    match table {
+        TableId::Missions => cell("missionObjective")
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback("Mission", "Миссия")),
+        TableId::Drones => match (
+            cell("factoryNumber").map(str::trim),
+            cell("alternativeNumber").map(str::trim),
+        ) {
+            (Some(factory), Some(alternative)) => format!("{factory} ({alternative})"),
+            (Some(number), None) | (None, Some(number)) => number.to_owned(),
+            (None, None) => fallback("Aircraft", "Борт"),
+        },
+        TableId::Flights => cell("mission")
+            .filter(|value| !value.starts_with("id:"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback("Flight", "Полет")),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct TableFileManagerTarget {
     pub table: TableId,
-    pub row_index: usize,
+    pub row_id: RecordId,
 }
 
 const STATE_OPTIONS: &[&str] = &["Готов к вылету", "Уничтожен"];
@@ -60,13 +220,6 @@ pub struct TableOption {
 }
 
 impl TableOption {
-    pub fn plain(value: String) -> Self {
-        Self {
-            label: value.clone(),
-            value,
-        }
-    }
-
     pub fn aircraft_status(value: &str, language: Language) -> Self {
         let label = match value {
             "Готов к вылету" => language.text("Ready to fly", "Готов к вылету"),
@@ -388,6 +541,37 @@ pub fn table_schema(table: TableId) -> &'static TableSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_rows_and_paths_survive_migration_with_stable_ids() {
+        let legacy = r#"{
+            "Flights":[{"cells":{"mission":"Inspection","drone":"Duplicate"},"files":["test.ulg"]}],
+            "Missions":[{"cells":{"missionObjective":"Inspection"},"files":[]}],
+            "Drones":[{"cells":{"factoryNumber":"Duplicate"}},{"cells":{"factoryNumber":"Duplicate"}}]
+        }"#;
+        let (tables, migrated) = decode_tables(legacy).unwrap();
+        assert!(migrated);
+        let flight = &tables[&TableId::Flights][0];
+        let mission_id = tables[&TableId::Missions][0].id;
+        assert_eq!(flight.cells["mission"], mission_id.reference());
+        assert_eq!(flight.cells["drone"], "Duplicate");
+        assert_eq!(flight.files[0].local_path, PathBuf::from("test.ulg"));
+
+        let (reopened, migrated) = decode_tables(&serde_json::to_string(&tables).unwrap()).unwrap();
+        assert!(!migrated);
+        assert_eq!(reopened[&TableId::Flights][0].id, flight.id);
+        assert_eq!(
+            reopened[&TableId::Flights][0].files[0].id,
+            flight.files[0].id
+        );
+        let mut renamed = reopened;
+        renamed.get_mut(&TableId::Missions).unwrap()[0]
+            .cells
+            .insert("missionObjective".into(), "Renamed".into());
+        let options = reference_options(&renamed, TableId::Missions, Language::English);
+        assert_eq!(options[0].value, flight.cells["mission"]);
+        assert_eq!(options[0].label, "Renamed");
+    }
 
     #[test]
     fn every_table_has_non_empty_schema() {

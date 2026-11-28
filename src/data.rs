@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::RangeInclusive};
 
 pub const MAX_CHART_POINTS: usize = 250;
 
@@ -7,61 +7,89 @@ const TIMESTAMP_FIELDS: &[&str] = &["TimeUS", "timestamp"];
 #[derive(Clone, Debug, Default)]
 pub struct ParsedLog {
     pub(crate) series: HashMap<String, Vec<(u64, f64)>>,
-    pub(crate) time_range: (f64, f64),
+    pub(crate) source_time_range: Option<(u64, u64)>,
     pub(crate) parameters: Vec<String>,
     pub(crate) parameter_groups: Vec<ParamGroup>,
     pub(crate) info_entries: Vec<LogInfoEntry>,
 }
 
-impl ParsedLog {
-    pub fn time_range(&self) -> (f64, f64) {
-        if self.series.is_empty() {
-            return (0.0, 1.0);
-        }
-        self.time_range
+pub type Sample = (u64, f64);
+
+/// A recording's series are addressed within that recording. Queries use nanoseconds
+/// relative to its origin, and may include an adjacent sample on either side for plotting.
+pub trait LogSource: Send + Sync {
+    fn origin_ns(&self) -> Option<u64>;
+    fn parameters(&self) -> &[String];
+    fn parameter_groups(&self) -> &[ParamGroup];
+    fn info_entries(&self) -> &[LogInfoEntry];
+    fn series_end_ns(&self, field: &str) -> Option<u64>;
+    fn query_series(
+        &self,
+        field: &str,
+        window: RangeInclusive<u64>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Sample>>;
+    /// Look up an original sample, or linearly interpolate between its neighbors.
+    /// This runs on the UI thread, so implementations must use locally available data.
+    fn sample_at(&self, field: &str, time_ns: u64) -> Option<f64>;
+}
+
+impl LogSource for ParsedLog {
+    fn origin_ns(&self) -> Option<u64> {
+        self.source_time_range.map(|(start, _)| start)
     }
 
-    pub fn parameters(&self) -> &[String] {
+    fn parameters(&self) -> &[String] {
         &self.parameters
     }
 
-    pub fn parameter_groups(&self) -> &[ParamGroup] {
+    fn parameter_groups(&self) -> &[ParamGroup] {
         &self.parameter_groups
     }
 
-    pub fn info_entries(&self) -> &[LogInfoEntry] {
+    fn info_entries(&self) -> &[LogInfoEntry] {
         &self.info_entries
     }
 
-    pub fn get_series(&self, param: &str) -> Option<Vec<(f64, f64)>> {
-        let data = self.series.get(param)?;
-        if data.is_empty() {
-            return None;
-        }
-        Some(
-            data.iter()
-                .map(|(ns, v)| (*ns as f64 / 1_000_000.0, *v))
-                .collect(),
-        )
+    fn series_end_ns(&self, field: &str) -> Option<u64> {
+        Some(self.series.get(field)?.last()?.0 - self.origin_ns()?)
     }
 
-    pub fn chart_time_range(&self, param: &str) -> Option<(f64, f64)> {
-        let &(last_ns, _) = self.series.get(param)?.last()?;
-        Some((0.0, (last_ns as f64 / 1_000_000.0).max(0.001)))
+    fn query_series(
+        &self,
+        field: &str,
+        window: RangeInclusive<u64>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Sample>> {
+        let data = self
+            .series
+            .get(field)
+            .ok_or_else(|| anyhow::anyhow!("Unknown field: {field}"))?;
+        let origin = self.origin_ns().unwrap_or_default();
+        let Some(start) = origin
+            .checked_add(*window.start())
+            .filter(|_| !window.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let slice = filter_series_to_range(data, start, origin.saturating_add(*window.end()));
+        Ok(downsample_series(slice, limit)
+            .into_iter()
+            .map(|(time, value)| (time - origin, value))
+            .collect())
     }
 
-    pub fn validate_param_series(&self, param: &str) -> Option<Vec<(f64, f64)>> {
-        let series = self.get_series(param)?;
-        if let Some(&(first_ts, _)) = series.first() {
-            log::info!(
-                "Param {}: first TimeUS/timestamp = {:.2} ms ({:.3} s)",
-                param,
-                first_ts,
-                first_ts / 1000.0
-            );
-            log::info!("Param {}: {} points", param, series.len());
+    fn sample_at(&self, field: &str, time_ns: u64) -> Option<f64> {
+        let data = self.series.get(field)?;
+        let time = self.origin_ns()?.checked_add(time_ns)?;
+        let next = data.partition_point(|&(t, _)| t <= time);
+        let &(left_time, left_value) = data.get(next.checked_sub(1)?)?;
+        if left_time == time {
+            return Some(left_value);
         }
-        Some(series)
+        let &(right_time, right_value) = data.get(next)?;
+        let fraction = (time - left_time) as f64 / (right_time - left_time) as f64;
+        Some(left_value * (1.0 - fraction) + right_value * fraction)
     }
 }
 
@@ -69,12 +97,16 @@ pub fn is_timestamp_field(field_name: &str) -> bool {
     TIMESTAMP_FIELDS.contains(&field_name)
 }
 
-pub fn filter_series_to_range(
-    data: &[(f64, f64)],
-    range_start: f64,
-    range_end: f64,
-) -> &[(f64, f64)] {
-    if data.is_empty() || range_start > data[data.len() - 1].0 || range_end < data[0].0 {
+pub fn filter_series_to_range<T: Copy + PartialOrd>(
+    data: &[(T, f64)],
+    range_start: T,
+    range_end: T,
+) -> &[(T, f64)] {
+    if data.is_empty()
+        || range_start > range_end
+        || range_start > data[data.len() - 1].0
+        || range_end < data[0].0
+    {
         return &[];
     }
     let start_idx = data.partition_point(|(t, _)| *t < range_start);
@@ -87,11 +119,18 @@ pub fn filter_series_to_range(
     &data[start_idx..=end_idx]
 }
 
-pub fn downsample_series(data: &[(f64, f64)], max_points: usize) -> Vec<(f64, f64)> {
-    if data.len() <= max_points || data.len() < 3 {
+fn downsample_series(data: &[Sample], max_points: usize) -> Vec<Sample> {
+    if data.len() <= max_points {
         return data.to_vec();
     }
+    match max_points {
+        0 => return Vec::new(),
+        1 => return vec![data[0]],
+        2 => return vec![data[0], data[data.len() - 1]],
+        _ => {}
+    }
 
+    let time_origin = data[0].0;
     let n_buckets = max_points - 2;
     let mut result = Vec::with_capacity(max_points);
     result.push(data[0]);
@@ -113,29 +152,31 @@ pub fn downsample_series(data: &[(f64, f64)], max_points: usize) -> Vec<(f64, f6
         let next_count = (next_bucket_end - next_bucket_start).max(1);
         let (next_sum_x, next_sum_y) = data[next_bucket_start..next_bucket_end]
             .iter()
-            .fold((0.0, 0.0), |(sx, sy), (x, y)| (sx + x, sy + y));
+            .fold((0.0, 0.0), |(sx, sy), &(x, y)| {
+                (sx + (x - time_origin) as f64, sy + y)
+            });
         let next_avg = (
             next_sum_x / next_count as f64,
             next_sum_y / next_count as f64,
         );
 
-        let prev = *result.last().unwrap();
+        let (prev_t, prev_y) = *result.last().unwrap();
+        let prev_x = (prev_t - time_origin) as f64;
 
         let mut max_area = 0.0f64;
-        let mut best_idx = bucket_start;
+        let mut best_point = data[bucket_start];
 
-        for j in bucket_start..bucket_end {
-            let point = data[j];
-            let area = ((point.0 - prev.0) * (next_avg.1 - prev.1)
-                - (next_avg.0 - prev.0) * (point.1 - prev.1))
+        for &point in &data[bucket_start..bucket_end] {
+            let area = (((point.0 - prev_t) as f64) * (next_avg.1 - prev_y)
+                - (next_avg.0 - prev_x) * (point.1 - prev_y))
                 .abs();
             if area > max_area {
                 max_area = area;
-                best_idx = j;
+                best_point = point;
             }
         }
 
-        result.push(data[best_idx]);
+        result.push(best_point);
     }
 
     result.push(*data.last().unwrap());
@@ -182,11 +223,7 @@ mod tests {
                 max_ns = max_ns.max(ns);
             }
         }
-        let time_range = if min_ns <= max_ns {
-            (min_ns as f64 / 1_000_000.0, max_ns as f64 / 1_000_000.0)
-        } else {
-            (0.0, 1.0)
-        };
+        let source_time_range = (min_ns <= max_ns).then_some((min_ns, max_ns));
         let parameters: Vec<String> = series.keys().cloned().collect();
         let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for p in &parameters {
@@ -207,7 +244,7 @@ mod tests {
             .collect();
         ParsedLog {
             series,
-            time_range,
+            source_time_range,
             parameters,
             parameter_groups,
             info_entries: Vec::new(),
@@ -216,7 +253,7 @@ mod tests {
 
     #[test]
     fn test_downsample_series_returns_all_when_under_threshold() {
-        let data: Vec<(f64, f64)> = (0..100).map(|i| (i as f64, i as f64 * 2.0)).collect();
+        let data: Vec<Sample> = (0..100).map(|i| (i, i as f64 * 2.0)).collect();
         let result = downsample_series(&data, 500);
         assert_eq!(result.len(), 100);
         assert_eq!(result, data);
@@ -224,25 +261,19 @@ mod tests {
 
     #[test]
     fn test_downsample_series_reduces_points() {
-        let data: Vec<(f64, f64)> = (0..5000).map(|i| (i as f64, i as f64)).collect();
+        let data: Vec<Sample> = (0..5000).map(|i| (i, i as f64)).collect();
         let result = downsample_series(&data, 250);
         assert!(result.len() <= 250);
-        assert_eq!(result[0], (0.0, 0.0));
-        assert_eq!(result.last().copied(), Some((4999.0, 4999.0)));
+        assert_eq!(result[0], (0, 0.0));
+        assert_eq!(result.last().copied(), Some((4999, 4999.0)));
     }
 
     #[test]
     fn test_downsample_series_preserves_first_and_last() {
-        let data = vec![
-            (1.0, 10.0),
-            (2.0, 20.0),
-            (3.0, 30.0),
-            (4.0, 40.0),
-            (5.0, 50.0),
-        ];
+        let data = vec![(1, 10.0), (2, 20.0), (3, 30.0), (4, 40.0), (5, 50.0)];
         let result = downsample_series(&data, 3);
-        assert_eq!(result[0], (1.0, 10.0));
-        assert_eq!(result.last().copied(), Some((5.0, 50.0)));
+        assert_eq!(result[0], (1, 10.0));
+        assert_eq!(result.last().copied(), Some((5, 50.0)));
     }
 
     #[test]
@@ -251,17 +282,13 @@ mod tests {
             "A.x",
             vec![(1_000_000, 1.0), (5_000_000, 2.0), (3_000_000, 1.5)],
         )]);
-        let (min, max) = log.time_range();
-        assert!((min - 1.0).abs() < 1e-9);
-        assert!((max - 5.0).abs() < 1e-9);
+        assert_eq!(log.source_time_range, Some((1_000_000, 5_000_000)));
     }
 
     #[test]
     fn test_time_range_empty() {
         let log = ParsedLog::default();
-        let (min, max) = log.time_range();
-        assert_eq!(min, 0.0);
-        assert_eq!(max, 1.0);
+        assert_eq!(log.origin_ns(), None);
     }
 
     #[test]
@@ -316,65 +343,73 @@ mod tests {
     }
 
     #[test]
-    fn test_get_series() {
+    fn test_query_series() {
         let log = make_parsed_log([
             ("A.v", vec![(1_000_000, 10.0), (2_000_000, 20.0)]),
             ("B.v", vec![(3_000_000, 99.0)]),
         ]);
-        let series = log.get_series("A.v").unwrap();
+        let series = log.query_series("A.v", 0..=u64::MAX, 10).unwrap();
         assert_eq!(series.len(), 2);
-        assert_eq!(series[0], (1.0, 10.0));
-        assert_eq!(series[1], (2.0, 20.0));
+        assert_eq!(series[0], (0, 10.0));
+        assert_eq!(series[1], (1_000_000, 20.0));
     }
 
     #[test]
     fn test_filter_leaves_empty_ranges_blank_and_keeps_segment_neighbors() {
-        let series = vec![(12_000.0, 1.0), (13_000.0, 2.0)];
-        assert!(filter_series_to_range(&series, 0.0, 11_000.0).is_empty());
-        assert!(filter_series_to_range(&series, 14_000.0, 15_000.0).is_empty());
-        assert_eq!(filter_series_to_range(&series, 12_200.0, 12_800.0), series);
+        let series = vec![(12_000, 1.0), (13_000, 2.0)];
+        assert!(filter_series_to_range(&series, 0, 11_000).is_empty());
+        assert!(filter_series_to_range(&series, 14_000, 15_000).is_empty());
+        assert_eq!(filter_series_to_range(&series, 12_200, 12_800), series);
     }
 
     #[test]
-    fn test_get_series_non_zero_start() {
+    fn test_query_series_normalizes_epoch_with_nanosecond_precision() {
         let log = make_parsed_log([(
             "A.v",
             vec![
-                (12_000_000_000, 1.0),
-                (13_000_000_000, 2.0),
-                (14_000_000_000, 3.0),
+                (1_700_000_000_000_000_000, 1.0),
+                (1_700_000_000_000_000_001, 2.0),
+                (1_700_000_000_000_000_002, 3.0),
             ],
         )]);
-        let series = log.get_series("A.v").unwrap();
+        let series = log.query_series("A.v", 0..=u64::MAX, 10).unwrap();
         assert_eq!(series.len(), 3);
-        assert_eq!(series[0].0, 12_000.0);
-        assert_eq!(series[1].0, 13_000.0);
-        assert_eq!(series[2].0, 14_000.0);
+        assert_eq!(series[0].0, 0);
+        assert_eq!(series[1].0, 1);
+        assert_eq!(series[2].0, 2);
+    }
+
+    #[test]
+    fn queries_enforce_the_limit_without_affecting_the_original_samples() {
+        let log = make_parsed_log([("A.v", vec![(0, 0.0), (1, 9.0), (2, 0.0)])]);
+        assert_eq!(
+            log.query_series("A.v", 0..=2, 2).unwrap(),
+            [(0, 0.0), (2, 0.0)]
+        );
+        assert!(log.query_series("A.v", 0..=2, 0).unwrap().is_empty());
+        assert_eq!(log.sample_at("A.v", 1), Some(9.0));
     }
 
     #[test]
     fn test_chart_time_range_starts_at_zero() {
         let log = make_parsed_log([("A.v", vec![(1_000_000, 10.0), (3_000_000, 30.0)])]);
-        assert_eq!(log.chart_time_range("A.v"), Some((0.0, 3.0)));
+        assert_eq!(log.series_end_ns("A.v"), Some(2_000_000));
     }
 
     #[test]
-    fn test_validate_param_series_match() {
-        let _ = env_logger::try_init();
+    fn test_sample_at_uses_original_points() {
         let log = make_parsed_log([("A.v", vec![(1_000_000, 10.0), (2_000_000, 20.0)])]);
-        let result = log.validate_param_series("A.v");
-        assert_eq!(result.as_ref().map(|s| s.len()), Some(2));
-        assert_eq!(result.unwrap()[0], (1.0, 10.0));
+        assert_eq!(log.sample_at("A.v", 0), Some(10.0));
+        assert_eq!(log.sample_at("A.v", 500_000), Some(15.0));
     }
 
     #[test]
-    fn test_validate_param_series_mismatch() {
-        let _ = env_logger::try_init();
+    fn test_sample_at_rejects_out_of_range_or_unknown_field() {
         let log = make_parsed_log([
             ("A.v", vec![(1_000_000, 10.0), (3_000_000, 30.0)]),
             ("A.x", vec![(2_000_000, 99.0)]),
         ]);
-        let result = log.validate_param_series("A.v");
-        assert_eq!(result.as_ref().map(|s| s.len()), Some(2));
+        assert_eq!(log.sample_at("A.v", 2_000_001), None);
+        assert_eq!(log.sample_at("missing", 0), None);
     }
 }

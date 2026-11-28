@@ -11,13 +11,13 @@ use plotters_iced::ChartWidget;
 
 use crate::app::{table_schema, App, Message, SidebarItem, TableColumnType, TableId};
 use crate::chart::{LogChart, CHART_PLOT_LEFT, CHART_PLOT_RIGHT};
-use crate::data::LogInfoKind;
 use crate::table::TableOption;
 use crate::ui::{
     chart_card_container, chart_remove_button, nav_icon_button, param_add_button,
     param_add_disabled, param_icon_button, params_panel_container, themed_container, themed_text,
     ACCENT_COLOR, TEXT_DIM, TEXT_ERROR, TEXT_HIGHLIGHT, TEXT_INFO, TEXT_MUTED, TEXT_PRIMARY,
 };
+use rokku::data::LogInfoKind;
 
 mod state_views;
 
@@ -443,7 +443,7 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
             .into()
     };
 
-    let charts_section: Element<Message> = if let Some(ref records) = app.records {
+    let charts_section: Element<Message> = if app.records.is_some() {
         if app.active_charts.is_empty() {
             text(app.settings.language.text(
                 "Click + next to a parameter on the left to add a chart",
@@ -453,34 +453,40 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
             .style(|theme| themed_text(theme, TEXT_MUTED))
             .into()
         } else {
-            let charts: Vec<_> = app
+            let cursor = app.cursor_time.unwrap_or(0.0);
+            let values: Vec<_> = app
                 .active_charts
                 .iter()
-                .enumerate()
-                .filter_map(|(idx, param)| {
-                    let data = records.get_series(param)?;
-                    let range = app
-                        .chart_zoom
-                        .get(param)
-                        .copied()
-                        .or_else(|| records.chart_time_range(param))?;
-                    let chart = LogChart::with_cursor(
-                        &data,
-                        idx,
-                        app.cursor_time,
-                        range,
-                        app.settings.max_chart_points,
-                    );
-                    Some((idx, param, range, chart))
-                })
-                .collect();
-            let cursor = app.cursor_time.unwrap_or(0.0);
-            let values: Vec<_> = charts
-                .iter()
-                .map(|(_, param, _, chart)| (param.as_str(), chart.value_at_time(cursor)))
+                .map(|field| (field.as_str(), app.chart_sample(field, cursor)))
                 .collect();
             let mut charts_col = Column::new().spacing(16);
-            for (idx, param, (zoom_start, zoom_end), chart) in charts {
+            for (idx, param) in app.active_charts.iter().enumerate() {
+                let Some(query) = app.chart_query(param) else {
+                    continue;
+                };
+                let (zoom_start, zoom_end) = query.range;
+                let (points, error) = app.chart_display(param, query);
+                let chart = LogChart::new(
+                    points.cloned().unwrap_or_default(),
+                    idx,
+                    app.cursor_time,
+                    query.range,
+                );
+                let status: Element<Message> = match (points, error) {
+                    (None, None) => text(
+                        app.settings
+                            .language
+                            .text("Loading chart data…", "Загрузка данных графика…"),
+                    )
+                    .size(12)
+                    .style(|theme| themed_text(theme, TEXT_MUTED))
+                    .into(),
+                    (_, Some(error)) => text(error)
+                        .size(12)
+                        .style(|theme| themed_text(theme, TEXT_ERROR))
+                        .into(),
+                    (Some(_), None) => Space::with_height(0).into(),
+                };
                 let param_clone = param.clone();
                 let param_for_scroll = param.clone();
                 let chart_widget_width = if let Some((_, w)) = app.chart_bounds {
@@ -545,6 +551,7 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
                             ]
                             .spacing(12)
                             .align_y(Alignment::Center),
+                            status,
                             chart_with_tooltip,
                         ]
                         .spacing(12)
@@ -698,354 +705,187 @@ pub fn profile_view(app: &App) -> Element<'_, Message> {
         .map(|row| row.files.len())
         .sum();
 
-    let body: Element<Message> = if !app.profile_registered {
-        let status_is_error = app.profile_status.is_some_and(|status| status.is_error());
-        let is_login_mode = app.profile_is_login_mode;
-
-        let auth_fields: Element<Message> = if is_login_mode {
-            column![
-                text("Email")
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                text_input("name@example.com", &app.profile_login_email)
-                    .on_input(Message::ProfileLoginEmailChanged)
-                    .width(Length::Fill)
-                    .padding(10),
-                Space::with_height(2),
-                text(app.settings.language.text("Password", "Пароль"))
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                text_input(
-                    app.settings
-                        .language
-                        .text("Enter your password", "Введите пароль"),
-                    &app.profile_login_password
-                )
-                .on_input(Message::ProfileLoginPasswordChanged)
-                .secure(true)
-                .width(Length::Fill)
-                .padding(10),
-            ]
-            .spacing(2)
-            .into()
-        } else {
-            column![
-                text(app.settings.language.text("Name", "Имя"))
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                text_input(
-                    app.settings.language.text("Enter your name", "Введите имя"),
-                    &app.profile_registration_name
-                )
-                .on_input(Message::ProfileRegistrationNameChanged)
-                .width(Length::Fill)
-                .padding(10),
-                Space::with_height(2),
-                text("Email")
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                text_input("name@example.com", &app.profile_registration_email)
-                    .on_input(Message::ProfileRegistrationEmailChanged)
-                    .width(Length::Fill)
-                    .padding(10),
-                Space::with_height(2),
-                text(app.settings.language.text("Password", "Пароль"))
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                text_input(
-                    app.settings
-                        .language
-                        .text("At least 6 characters", "Минимум 6 символов"),
-                    &app.profile_registration_password
-                )
-                .on_input(Message::ProfileRegistrationPasswordChanged)
-                .secure(true)
-                .width(Length::Fill)
-                .padding(10),
-            ]
-            .spacing(2)
-            .into()
-        };
-
-        let registration_card = Container::new(
-            column![
-                row![
-                    text(iced_fonts::nerd::icon_to_string(if is_login_mode {
-                        Nerd::Login
-                    } else {
-                        Nerd::AccountCircle
-                    }))
-                    .font(NERD_FONT)
-                    .size(22)
-                    .style(|theme| themed_text(theme, ACCENT_COLOR)),
-                    text(if is_login_mode { app.settings.language.text("Sign in", "Логин") } else { app.settings.language.text("Register", "Регистрация") })
-                        .size(26)
-                        .style(|theme| themed_text(theme, ACCENT_COLOR)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                text(app.settings.language.text("Sign in or register to sync your data and continue working from any device.", "Войдите в профиль или зарегистрируйтесь, чтобы синхронизировать данные и продолжить работу с любого устройства."))
-                    .size(13)
-                    .style(|theme| themed_text(theme, TEXT_MUTED)),
-                Space::with_height(6),
-                Container::new(Space::with_height(1))
-                    .width(Length::Fill)
-                    .style(|theme: &iced::Theme| {
-                        let palette = theme.extended_palette();
-                        iced::widget::container::Style {
-                            background: Some(iced::Background::Color(
-                                palette.background.strong.color.scale_alpha(0.7),
-                            )),
-                            ..Default::default()
-                        }
-                    }),
-                Space::with_height(10),
-                Container::new(auth_fields)
-                    .width(Length::Fill)
-                    .height(Length::Fixed(170.0)),
-                Space::with_height(8),
-                row![
-                    button(
-                        row![
-                            text(iced_fonts::nerd::icon_to_string(if is_login_mode {
-                                Nerd::Login
-                            } else {
-                                Nerd::Check
-                            }))
-                            .font(NERD_FONT)
-                            .size(13),
-                            text(if is_login_mode {
-                                app.settings.language.text("Sign in", "Войти")
-                            } else {
-                                app.settings.language.text("Register", "Зарегистрироваться")
-                            })
-                            .size(13),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(if is_login_mode {
-                        Message::ProfileLoginSubmitted
-                    } else {
-                        Message::ProfileRegisterSubmitted
-                    })
-                    .style(button::secondary)
-                    .padding([8, 12]),
-                    button(if is_login_mode {
-                        app.settings.language.text("Don't have an account?", "Нет аккаунта?")
-                    } else {
-                        app.settings.language.text("Already have an account?", "Уже есть аккаунт?")
-                    })
-                    .on_press(if is_login_mode {
-                        Message::ProfileSwitchToRegistration
-                    } else {
-                        Message::ProfileSwitchToLogin
-                    })
-                    .style(param_icon_button)
-                    .padding([8, 12]),
-                ]
-                .spacing(8),
-                if let Some(status) = &app.profile_status {
-                    text(status.label(app.settings.language)).size(12).style(move |theme| {
-                        if status_is_error {
-                            themed_text(theme, TEXT_ERROR)
-                        } else {
-                            themed_text(theme, TEXT_INFO)
-                        }
-                    })
-                } else {
-                    text("")
-                }
-            ]
-            .spacing(6)
-            .padding([22, 24])
-            .width(Length::Fill)
-            .height(Length::Fixed(430.0)),
+    let body: Element<Message> = column![
+        text(
+            app.settings
+                .language
+                .text("Local profile", "Локальный профиль")
         )
-        .style(chart_card_container);
-
-        Container::new(
-            row![
-                Space::with_width(Length::Fill),
-                Container::new(registration_card).width(Length::FillPortion(3)),
-                Space::with_width(Length::Fill),
-            ]
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .into()
-    } else {
-        column![
-            text(app.settings.language.text("Profile", "Профиль"))
-                .size(26)
-                .style(|theme| themed_text(theme, ACCENT_COLOR)),
-            Space::with_height(8),
-            row![
-                Container::new(
-                    column![
-                        text(app.settings.language.text("Information", "Информация"))
-                            .size(15)
-                            .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
-                        Space::with_height(8),
-                        text(localized_format!(
-                            app.settings.language,
-                            "Name: {}",
-                            "Имя: {}",
-                            app.profile_name
-                        ))
-                        .size(13)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                        text(format!("Email: {}", app.profile_email))
-                            .size(13)
-                            .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                        text(localized_format!(
-                            app.settings.language,
-                            "Avatar: {}",
-                            "Аватар: {}",
-                            app.profile_avatar_path
-                                .as_ref()
-                                .and_then(|p| std::path::Path::new(p).file_name())
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(
-                                    app.settings.language.text("None selected", "Не выбран")
-                                )
-                        ))
-                        .size(13)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                        Space::with_height(4),
-                        button(
-                            row![
-                                text(iced_fonts::nerd::icon_to_string(Nerd::Image))
-                                    .font(NERD_FONT)
-                                    .size(12),
-                                text(
-                                    app.settings
-                                        .language
-                                        .text("Choose avatar", "Выбрать аватар")
-                                )
-                                .size(12),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        )
-                        .on_press(Message::ProfileAvatarPick)
-                        .style(param_icon_button)
-                        .padding([6, 10]),
-                    ]
-                    .spacing(4)
-                    .padding(16),
-                )
-                .style(chart_card_container)
-                .width(Length::FillPortion(2))
-                .height(Length::Fixed(190.0)),
-                Container::new(
-                    column![
-                        text(app.settings.language.text("Statistics", "Статистика"))
-                            .size(15)
-                            .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
-                        Space::with_height(8),
-                        text(localized_format!(
-                            app.settings.language,
-                            "Flights: {}",
-                            "Полеты: {}",
-                            flights_count
-                        ))
-                        .size(13)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                        text(localized_format!(
-                            app.settings.language,
-                            "Missions: {}",
-                            "Миссии: {}",
-                            missions_count
-                        ))
-                        .size(13)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                        text(localized_format!(
-                            app.settings.language,
-                            "Aircraft: {}",
-                            "Борты: {}",
-                            drones_count
-                        ))
-                        .size(13)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                        text(localized_format!(
-                            app.settings.language,
-                            "Files: {}",
-                            "Файлы: {}",
-                            attached_files_count
-                        ))
-                        .size(13)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                    ]
-                    .spacing(4)
-                    .padding(16),
-                )
-                .style(chart_card_container)
-                .width(Length::FillPortion(2))
-                .height(Length::Fixed(190.0)),
-            ]
-            .spacing(12),
-            Space::with_height(12),
+        .size(26)
+        .style(|theme| themed_text(theme, ACCENT_COLOR)),
+        Space::with_height(8),
+        row![
             Container::new(
                 column![
-                    text(
-                        app.settings
-                            .language
-                            .text("Edit profile", "Редактирование профиля")
-                    )
-                    .size(15)
-                    .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
+                    text(app.settings.language.text("Information", "Информация"))
+                        .size(15)
+                        .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
                     Space::with_height(8),
-                    text(app.settings.language.text("Name", "Имя"))
-                        .size(12)
+                    text(localized_format!(
+                        app.settings.language,
+                        "Name: {}",
+                        "Имя: {}",
+                        app.profile_name
+                    ))
+                    .size(13)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                    text(format!("Email: {}", app.profile_email))
+                        .size(13)
                         .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                    text_input(app.settings.language.text("Name", "Имя"), &app.profile_name)
-                        .on_input(Message::ProfileNameChanged)
-                        .padding(8),
-                    Space::with_height(6),
-                    text("Email")
-                        .size(12)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                    text_input("Email", &app.profile_email)
-                        .on_input(Message::ProfileEmailChanged)
-                        .padding(8),
-                    Space::with_height(6),
-                    text(app.settings.language.text("About me", "О себе"))
-                        .size(12)
-                        .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                    text_input(
-                        app.settings
-                            .language
-                            .text("Short bio", "Краткая информация"),
-                        &app.profile_bio
-                    )
-                    .on_input(Message::ProfileBioChanged)
-                    .padding(8),
-                    Space::with_height(10),
+                    text(localized_format!(
+                        app.settings.language,
+                        "Avatar: {}",
+                        "Аватар: {}",
+                        app.profile_avatar_path
+                            .as_ref()
+                            .and_then(|p| std::path::Path::new(p).file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(app.settings.language.text("None selected", "Не выбран"))
+                    ))
+                    .size(13)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                    Space::with_height(4),
                     button(
-                        app.settings
-                            .language
-                            .text("Save changes", "Сохранить изменения")
+                        row![
+                            text(iced_fonts::nerd::icon_to_string(Nerd::Image))
+                                .font(NERD_FONT)
+                                .size(12),
+                            text(
+                                app.settings
+                                    .language
+                                    .text("Choose avatar", "Выбрать аватар")
+                            )
+                            .size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
                     )
-                    .on_press(Message::ProfileSaveChanges)
-                    .style(button::secondary),
-                    if let Some(status) = &app.profile_status {
-                        text(status.label(app.settings.language))
-                            .size(12)
-                            .style(|theme| themed_text(theme, TEXT_INFO))
-                    } else {
-                        text("")
-                    }
+                    .on_press(Message::ProfileAvatarPick)
+                    .style(param_icon_button)
+                    .padding([6, 10]),
                 ]
                 .spacing(4)
                 .padding(16),
             )
             .style(chart_card_container)
-            .width(Length::Fill),
+            .width(Length::FillPortion(2))
+            .height(Length::Fixed(190.0)),
+            Container::new(
+                column![
+                    text(app.settings.language.text("Statistics", "Статистика"))
+                        .size(15)
+                        .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
+                    Space::with_height(8),
+                    text(localized_format!(
+                        app.settings.language,
+                        "Flights: {}",
+                        "Полеты: {}",
+                        flights_count
+                    ))
+                    .size(13)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                    text(localized_format!(
+                        app.settings.language,
+                        "Missions: {}",
+                        "Миссии: {}",
+                        missions_count
+                    ))
+                    .size(13)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                    text(localized_format!(
+                        app.settings.language,
+                        "Aircraft: {}",
+                        "Борты: {}",
+                        drones_count
+                    ))
+                    .size(13)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                    text(localized_format!(
+                        app.settings.language,
+                        "Files: {}",
+                        "Файлы: {}",
+                        attached_files_count
+                    ))
+                    .size(13)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                ]
+                .spacing(4)
+                .padding(16),
+            )
+            .style(chart_card_container)
+            .width(Length::FillPortion(2))
+            .height(Length::Fixed(190.0)),
         ]
-        .spacing(0)
-        .into()
-    };
+        .spacing(12),
+        Space::with_height(12),
+        Container::new(
+            column![
+                text(
+                    app.settings
+                        .language
+                        .text("Edit profile", "Редактирование профиля")
+                )
+                .size(15)
+                .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
+                Space::with_height(8),
+                text(app.settings.language.text("Name", "Имя"))
+                    .size(12)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                text_input(app.settings.language.text("Name", "Имя"), &app.profile_name)
+                    .on_input(Message::ProfileNameChanged)
+                    .padding(8),
+                Space::with_height(6),
+                text("Email")
+                    .size(12)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                text_input("Email", &app.profile_email)
+                    .on_input(Message::ProfileEmailChanged)
+                    .padding(8),
+                Space::with_height(6),
+                text(app.settings.language.text("About me", "О себе"))
+                    .size(12)
+                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                text_input(
+                    app.settings
+                        .language
+                        .text("Short bio", "Краткая информация"),
+                    &app.profile_bio
+                )
+                .on_input(Message::ProfileBioChanged)
+                .padding(8),
+                Space::with_height(10),
+                button(
+                    app.settings
+                        .language
+                        .text("Save changes", "Сохранить изменения")
+                )
+                .on_press(Message::ProfileSaveChanges)
+                .style(button::secondary),
+                if let Some(status) = &app.profile_status {
+                    text(status.label(app.settings.language))
+                        .size(12)
+                        .style(move |theme| {
+                            themed_text(
+                                theme,
+                                if status.is_error() {
+                                    TEXT_ERROR
+                                } else {
+                                    TEXT_INFO
+                                },
+                            )
+                        })
+                } else {
+                    text("")
+                }
+            ]
+            .spacing(4)
+            .padding(16),
+        )
+        .style(chart_card_container)
+        .width(Length::Fill),
+    ]
+    .spacing(0)
+    .into();
 
     let content = column![body]
         .width(Length::Fill)
@@ -1172,9 +1012,53 @@ pub fn settings_view(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+fn table_storage_status(app: &App) -> Element<'_, Message> {
+    let language = app.settings.language;
+    if let Some(error) = &app.table_read_error {
+        return text(localized_format!(
+            language,
+            "Could not load saved tables: {}",
+            "Не удалось загрузить сохранённые таблицы: {}",
+            error
+        ))
+        .size(13)
+        .style(|theme| themed_text(theme, TEXT_ERROR))
+        .into();
+    }
+    let Some(error) = &app.table_save_error else {
+        return Space::with_height(0).into();
+    };
+    let discard: Element<Message> = if app.close_after_save.is_some() {
+        button(language.text("Close without saving", "Закрыть без сохранения"))
+            .on_press(Message::DiscardUnsavedTablesAndClose)
+            .style(button::danger)
+            .into()
+    } else {
+        Space::with_width(0).into()
+    };
+    column![
+        text(localized_format!(
+            language,
+            "Could not save tables: {}",
+            "Не удалось сохранить таблицы: {}",
+            error
+        ))
+        .size(13)
+        .style(|theme| themed_text(theme, TEXT_ERROR)),
+        row![
+            button(language.text("Retry save", "Повторить сохранение"))
+                .on_press(Message::RetryTableSave),
+            discard,
+        ]
+        .spacing(8),
+    ]
+    .spacing(6)
+    .into()
+}
+
 pub fn table_view(app: &App) -> Element<'_, Message> {
-    fn file_icon_for(path: &str) -> Nerd {
-        let extension = std::path::Path::new(path)
+    fn file_icon_for(path: &std::path::Path) -> Nerd {
+        let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_ascii_lowercase());
@@ -1187,7 +1071,7 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
         }
     }
 
-    fn file_size_label(path: &str, language: Language) -> String {
+    fn file_size_label(path: &std::path::Path, language: Language) -> String {
         let Ok(metadata) = std::fs::metadata(path) else {
             return "—".to_string();
         };
@@ -1208,22 +1092,23 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
         }
     }
 
-    fn is_log_file(path: &str) -> bool {
-        std::path::Path::new(path)
-            .extension()
+    fn is_log_file(path: &std::path::Path) -> bool {
+        path.extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("ulg"))
             .unwrap_or(false)
     }
 
-    if let Some(target) = app.active_file_manager {
+    if let Some((target, row_index, record)) = app.active_file_manager.and_then(|target| {
+        app.table_rows
+            .get(&target.table)?
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.id == target.row_id)
+            .map(|(index, row)| (target, index, row))
+    }) {
         let schema = table_schema(target.table);
-        let files = app
-            .table_rows
-            .get(&target.table)
-            .and_then(|rows| rows.get(target.row_index))
-            .map(|row| row.files.as_slice())
-            .unwrap_or(&[]);
+        let files = &record.files;
 
         let mut files_rows = Column::new().spacing(10);
         if files.is_empty() {
@@ -1241,11 +1126,12 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                 .padding(12),
             );
         } else {
-            for (file_index, file_path) in files.iter().enumerate() {
-                let file_name = std::path::Path::new(file_path)
+            for attachment in files {
+                let file_path = attachment.local_path.as_path();
+                let file_name = file_path
                     .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(file_path.as_str());
+                    .unwrap_or(file_path.as_os_str())
+                    .to_string_lossy();
                 let icon = file_icon_for(file_path);
                 let show_graph_action = is_log_file(file_path);
                 let graph_action: Element<Message> = if show_graph_action {
@@ -1268,8 +1154,8 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                         )
                         .on_press(Message::TableOpenFileInGraph(
                             target.table,
-                            target.row_index,
-                            file_index,
+                            target.row_id,
+                            attachment.id,
                         ))
                         .style(param_icon_button)
                         .padding([5, 8]),
@@ -1297,7 +1183,7 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                                 text(format!(
                                     "{}  •  {}",
                                     file_size_label(file_path, app.settings.language),
-                                    file_path
+                                    file_path.display()
                                 ))
                                 .size(11)
                                 .style(|theme| themed_text(theme, TEXT_DIM)),
@@ -1320,8 +1206,8 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                                     )
                                     .on_press(Message::TableRemoveFile(
                                         target.table,
-                                        target.row_index,
-                                        file_index,
+                                        target.row_id,
+                                        attachment.id,
                                     ))
                                     .style(chart_remove_button)
                                     .padding([5, 8]),
@@ -1350,7 +1236,7 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                     "Record files: {} #{}",
                     "Файлы записи: {} #{}",
                     schema.label(app.settings.language),
-                    target.row_index + 1
+                    row_index + 1
                 ))
                 .size(22)
                 .style(|theme| themed_text(theme, ACCENT_COLOR)),
@@ -1365,10 +1251,11 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                 .padding([6, 10]),
             ]
             .align_y(Alignment::Center),
+            table_storage_status(app),
             Space::with_height(6),
             row![
                 button(app.settings.language.text("Add files", "Добавить файлы"))
-                    .on_press(Message::TableAddFiles(target.table, target.row_index))
+                    .on_press(Message::TableAddFiles(target.table, target.row_id))
                     .style(button::secondary),
             ]
             .align_y(Alignment::Center),
@@ -1442,12 +1329,17 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
         ))
         .size(13)
         .style(|theme| themed_text(theme, TEXT_MUTED)),
+        table_storage_status(app),
         Space::with_height(8),
         row![
             table_switcher,
             Space::with_width(Length::Fill),
             button(app.settings.language.text("Add record", "Добавить запись"))
-                .on_press(Message::TableAddRow(active_schema.id))
+                .on_press_maybe(
+                    app.table_read_error
+                        .is_none()
+                        .then_some(Message::TableAddRow(active_schema.id))
+                )
                 .style(button::secondary),
         ]
         .align_y(Alignment::Center),
@@ -1574,6 +1466,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
         );
     } else {
         for (row_index, row_data) in active_rows.iter().enumerate() {
+            let row_id = row_data.id;
             let mut data_row = row![Container::new(
                 text((row_index + 1).to_string())
                     .size(12)
@@ -1605,13 +1498,24 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                                 .iter()
                                 .find(|option| option.value == value)
                                 .cloned()
-                                .unwrap_or_else(|| TableOption::plain(value))
+                                .unwrap_or_else(|| TableOption {
+                                    label: if column.reference.is_some() && value.starts_with("id:")
+                                    {
+                                        app.settings
+                                            .language
+                                            .text("Missing record", "Запись отсутствует")
+                                            .to_owned()
+                                    } else {
+                                        value.clone()
+                                    },
+                                    value,
+                                })
                         });
                         pick_list(options, selected, {
                             let column_name = column.name.to_string();
                             move |selected_value| Message::TableCellChanged {
                                 table: app.active_table,
-                                row_index,
+                                row_id,
                                 column: column_name.clone(),
                                 value: selected_value.value,
                             }
@@ -1625,7 +1529,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                             let column_name = column.name.to_string();
                             move |new_value| Message::TableCellChanged {
                                 table: app.active_table,
-                                row_index,
+                                row_id,
                                 column: column_name.clone(),
                                 value: new_value,
                             }
@@ -1638,7 +1542,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                             let column_name = column.name.to_string();
                             move |new_value| Message::TableCellChanged {
                                 table: app.active_table,
-                                row_index,
+                                row_id,
                                 column: column_name.clone(),
                                 value: new_value,
                             }
@@ -1651,7 +1555,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                             let column_name = column.name.to_string();
                             move |new_value| Message::TableCellChanged {
                                 table: app.active_table,
-                                row_index,
+                                row_id,
                                 column: column_name.clone(),
                                 value: new_value,
                             }
@@ -1673,7 +1577,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                                 .font(NERD_FONT)
                                 .size(13),
                         )
-                        .on_press(Message::TableOpenFileManager(app.active_table, row_index))
+                        .on_press(Message::TableOpenFileManager(app.active_table, row_id))
                         .style(param_icon_button)
                         .padding([6, 8]),
                         button(
@@ -1681,7 +1585,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                                 .font(NERD_FONT)
                                 .size(13),
                         )
-                        .on_press(Message::TableRemoveRow(app.active_table, row_index))
+                        .on_press(Message::TableRemoveRow(app.active_table, row_id))
                         .style(chart_remove_button)
                         .padding([6, 8]),
                     ]

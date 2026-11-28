@@ -6,9 +6,8 @@
 mod app;
 mod chart;
 mod config;
-mod data;
 mod language;
-mod parser;
+mod storage;
 mod table;
 mod ui;
 
@@ -32,6 +31,10 @@ fn main() -> iced::Result {
         app::App::view,
     )
     .font(iced_fonts::NERD_FONT_BYTES)
+    .window(iced::window::Settings {
+        exit_on_close_request: false,
+        ..iced::window::Settings::default()
+    })
     .theme(app::App::theme)
     .subscription(app::App::subscription)
     .antialiasing(true)

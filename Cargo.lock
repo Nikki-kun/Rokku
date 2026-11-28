@@ -3482,6 +3482,7 @@ dependencies = [
  "anyhow",
  "env_logger",
  "flightlog-core",
+ "getrandom 0.3.4",
  "iced",
  "iced_fonts",
  "log",

@@ -2,18 +2,19 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 use iced::{event, keyboard, mouse, window, Subscription, Task};
 
-use crate::config::{self, AppConfig};
-use crate::data::{LogInfoEntry, ParamGroup, ParsedLog};
+use crate::config::{self, AppConfig, LocalProfile};
 use crate::language::{localized_format, Language};
-use crate::parser::parse_log;
-use crate::table::TableOption;
+use crate::table::{self, Attachment, RecordId, TableOption, TableRows};
 pub use crate::table::{table_schema, TableColumnType, TableFileManagerTarget, TableId, TableRow};
 use crate::ui::{
     charts_view, graph_builder_empty_view, loading_view, profile_view, settings_view, welcome_view,
 };
+use rokku::data::{LogInfoEntry, LogSource, ParamGroup, ParsedLog};
+use rokku::parser::parse_log;
 
 const SIDEBAR_WIDTH: f32 = 50.0;
 const SIDEBAR_GAP: f32 = 16.0;
@@ -55,7 +56,8 @@ pub enum Message {
     FileDropped(PathBuf),
     OpenFilePicker,
     FileSelected(Option<PathBuf>),
-    ParseComplete((PathBuf, Result<ParsedLog, String>)),
+    ParseComplete(u64, PathBuf, Result<Arc<ParsedLog>, String>),
+    ChartLoaded(String, u64, Result<ChartPoints, String>),
     AddChart(String),
     RemoveChart(usize),
     SetCursorTime(f64),
@@ -78,29 +80,23 @@ pub enum Message {
     SettingsOpenConfigFinished(Result<(), String>),
     TableSelected(TableId),
     TableAddRow(TableId),
-    TableRemoveRow(TableId, usize),
+    TableRemoveRow(TableId, RecordId),
     TableCellChanged {
         table: TableId,
-        row_index: usize,
+        row_id: RecordId,
         column: String,
         value: String,
     },
-    TableOpenFileManager(TableId, usize),
+    TableOpenFileManager(TableId, RecordId),
     TableCloseFileManager,
-    TableAddFiles(TableId, usize),
-    TableFilesSelected(TableId, usize, Vec<PathBuf>),
-    TableRemoveFile(TableId, usize, usize),
-    TableOpenFileInGraph(TableId, usize, usize),
+    TableAddFiles(TableId, RecordId),
+    TableFilesSelected(TableId, RecordId, Vec<PathBuf>),
+    TableRemoveFile(TableId, RecordId, RecordId),
+    TableOpenFileInGraph(TableId, RecordId, RecordId),
     SaveTableDataFinished(Result<(), String>),
-    ProfileRegistrationNameChanged(String),
-    ProfileRegistrationEmailChanged(String),
-    ProfileRegistrationPasswordChanged(String),
-    ProfileLoginEmailChanged(String),
-    ProfileLoginPasswordChanged(String),
-    ProfileSwitchToLogin,
-    ProfileSwitchToRegistration,
-    ProfileRegisterSubmitted,
-    ProfileLoginSubmitted,
+    RetryTableSave,
+    WindowCloseRequested(window::Id),
+    DiscardUnsavedTablesAndClose,
     ProfileNameChanged(String),
     ProfileEmailChanged(String),
     ProfileBioChanged(String),
@@ -112,52 +108,58 @@ pub enum Message {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ProfileStatus {
-    MissingRegistrationFields,
     InvalidEmail,
-    Created,
-    MissingCredentials,
-    SignedIn,
     MissingProfileFields,
     Saved,
+    SaveFailed,
 }
 
 impl ProfileStatus {
     pub fn label(self, language: Language) -> &'static str {
         match self {
-            Self::MissingRegistrationFields => language.text(
-                "Enter your name, email and password",
-                "Заполни имя, email и пароль",
-            ),
             Self::InvalidEmail => {
                 language.text("Enter a valid email address", "Введите корректный email")
             }
-            Self::Created => language.text("Profile created", "Профиль создан"),
-            Self::MissingCredentials => {
-                language.text("Enter your email and password", "Введите email и пароль")
-            }
-            Self::SignedIn => language.text("Signed in", "Вход выполнен"),
             Self::MissingProfileFields => language.text(
                 "Name and email cannot be empty",
                 "Имя и email не могут быть пустыми",
             ),
             Self::Saved => language.text("Profile changes saved", "Изменения профиля сохранены"),
+            Self::SaveFailed => language.text(
+                "Could not save local profile",
+                "Не удалось сохранить локальный профиль",
+            ),
         }
     }
 
     pub fn is_error(self) -> bool {
-        matches!(
-            self,
-            Self::MissingRegistrationFields
-                | Self::InvalidEmail
-                | Self::MissingCredentials
-                | Self::MissingProfileFields
-        )
+        !matches!(self, Self::Saved)
     }
+}
+
+pub type ChartPoints = Arc<[(f64, f64)]>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChartQuery {
+    pub range: (f64, f64),
+    limit: usize,
+}
+
+#[derive(Default)]
+struct ChartData {
+    pending: Option<(u64, ChartQuery)>,
+    ready: Option<(ChartQuery, ChartPoints)>,
+    failed: Option<(ChartQuery, String)>,
 }
 
 pub struct App {
     pub file_path: String,
-    pub records: Option<ParsedLog>,
+    pub records: Option<Arc<dyn LogSource>>,
+    load_request_id: u64,
+    parse_in_flight: bool,
+    pending_parse: Option<(u64, PathBuf)>,
+    chart_request_id: u64,
+    chart_data: HashMap<String, ChartData>,
     pub parameters: Vec<String>,
     pub parameter_groups: Vec<ParamGroup>,
     pub expanded_groups: std::collections::HashSet<String>,
@@ -179,15 +181,13 @@ pub struct App {
     pub settings_status: Option<String>,
     pub max_chart_points_input: String,
     pub active_table: TableId,
-    pub table_rows: HashMap<TableId, Vec<TableRow>>,
+    pub table_rows: TableRows,
+    pub table_read_error: Option<String>,
+    pub table_save_error: Option<String>,
+    table_dirty: bool,
+    table_save_in_flight: bool,
+    pub close_after_save: Option<window::Id>,
     pub active_file_manager: Option<TableFileManagerTarget>,
-    pub profile_registered: bool,
-    pub profile_registration_name: String,
-    pub profile_registration_email: String,
-    pub profile_registration_password: String,
-    pub profile_login_email: String,
-    pub profile_login_password: String,
-    pub profile_is_login_mode: bool,
     pub profile_name: String,
     pub profile_email: String,
     pub profile_bio: String,
@@ -204,125 +204,56 @@ impl App {
         }
     }
 
-    fn load_table_rows() -> HashMap<TableId, Vec<TableRow>> {
-        let mut defaults = HashMap::from([
-            (TableId::Flights, Vec::new()),
-            (TableId::Missions, Vec::new()),
-            (TableId::Drones, Vec::new()),
-        ]);
+    fn load_table_rows() -> Result<(TableRows, bool), String> {
         let path = Self::table_data_path();
-        if !path.exists() {
-            return defaults;
-        }
-        match fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<HashMap<TableId, Vec<TableRow>>>(&raw) {
-                Ok(mut parsed) => {
-                    for (table, rows) in defaults.drain() {
-                        parsed.entry(table).or_insert(rows);
-                    }
-                    parsed
-                }
-                Err(e) => {
-                    log::warn!("Некорректный формат файла таблиц {}: {}", path.display(), e);
-                    HashMap::from([
-                        (TableId::Flights, Vec::new()),
-                        (TableId::Missions, Vec::new()),
-                        (TableId::Drones, Vec::new()),
-                    ])
-                }
-            },
-            Err(e) => {
-                log::warn!("Не удалось прочитать файл таблиц {}: {}", path.display(), e);
-                HashMap::from([
-                    (TableId::Flights, Vec::new()),
-                    (TableId::Missions, Vec::new()),
-                    (TableId::Drones, Vec::new()),
-                ])
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((TableRows::new(), false))
             }
-        }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        table::decode_tables(&raw).map_err(|error| format!("{}: {error:#}", path.display()))
     }
 
-    fn save_table_data_task(table_rows: HashMap<TableId, Vec<TableRow>>) -> Task<Message> {
+    fn table_changed(&mut self) -> Task<Message> {
+        self.table_dirty = true;
+        self.start_table_save()
+    }
+
+    fn start_table_save(&mut self) -> Task<Message> {
+        if !self.table_dirty || self.table_save_in_flight || self.table_read_error.is_some() {
+            return Task::none();
+        }
+        self.table_dirty = false;
+        self.table_save_in_flight = true;
+        self.table_save_error = None;
+        let table_rows = self.table_rows.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let path = Self::table_data_path();
-                    let Some(parent) = path.parent() else {
-                        return Err(format!("Некорректный путь таблиц: {}", path.display()));
-                    };
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("Не удалось создать каталог {}: {}", parent.display(), e)
-                    })?;
-                    let raw = serde_json::to_string_pretty(&table_rows)
-                        .map_err(|e| format!("Ошибка сериализации таблиц: {}", e))?;
-                    fs::write(&path, raw).map_err(|e| {
-                        format!("Не удалось сохранить таблицы {}: {}", path.display(), e)
-                    })
+                    let raw = serde_json::to_vec_pretty(&table_rows)
+                        .map_err(|error| error.to_string())?;
+                    crate::storage::replace_file(&path, &raw)
+                        .map_err(|error| format!("{}: {error}", path.display()))
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Ошибка сохранения таблиц: {}", e)))
+                .map_err(|error| error.to_string())?
             },
             Message::SaveTableDataFinished,
         )
     }
 
-    pub fn table_reference_options(&self, table: TableId) -> Vec<TableOption> {
-        let Some(rows) = self.table_rows.get(&table) else {
-            return Vec::new();
-        };
+    fn table_row_mut(&mut self, table: TableId, id: RecordId) -> Option<&mut TableRow> {
+        self.table_rows
+            .get_mut(&table)?
+            .iter_mut()
+            .find(|row| row.id == id)
+    }
 
-        let mut options = Vec::with_capacity(rows.len());
-        for (idx, row) in rows.iter().enumerate() {
-            let fallback = |english, russian| TableOption {
-                value: format!("{} {}", russian, idx + 1),
-                label: format!(
-                    "{} {}",
-                    self.settings.language.text(english, russian),
-                    idx + 1
-                ),
-            };
-            let label = match table {
-                TableId::Missions => row
-                    .cells
-                    .get("missionObjective")
-                    .filter(|v| !v.trim().is_empty())
-                    .cloned()
-                    .map(TableOption::plain)
-                    .unwrap_or_else(|| fallback("Mission", "Миссия")),
-                TableId::Drones => {
-                    let factory = row
-                        .cells
-                        .get("factoryNumber")
-                        .map(|v| v.trim())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or("");
-                    let alternative = row
-                        .cells
-                        .get("alternativeNumber")
-                        .map(|v| v.trim())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or("");
-                    if !factory.is_empty() && !alternative.is_empty() {
-                        TableOption::plain(format!("{} ({})", factory, alternative))
-                    } else if !factory.is_empty() {
-                        TableOption::plain(factory.to_string())
-                    } else if !alternative.is_empty() {
-                        TableOption::plain(alternative.to_string())
-                    } else {
-                        fallback("Aircraft", "Борт")
-                    }
-                }
-                TableId::Flights => row
-                    .cells
-                    .get("mission")
-                    .filter(|v| !v.trim().is_empty())
-                    .cloned()
-                    .map(TableOption::plain)
-                    .unwrap_or_else(|| fallback("Flight", "Полет")),
-            };
-            options.push(label);
-        }
-        options
+    pub fn table_reference_options(&self, table: TableId) -> Vec<TableOption> {
+        table::reference_options(&self.table_rows, table, self.settings.language)
     }
 
     pub fn theme(&self) -> iced::Theme {
@@ -500,7 +431,7 @@ impl App {
 
     fn open_table_files_picker_task(
         table: TableId,
-        row_index: usize,
+        row_id: RecordId,
         language: Language,
     ) -> Task<Message> {
         Task::perform(
@@ -517,9 +448,9 @@ impl App {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-                (table, row_index, files)
+                (table, row_id, files)
             },
-            |(table, row_index, files)| Message::TableFilesSelected(table, row_index, files),
+            |(table, row_id, files)| Message::TableFilesSelected(table, row_id, files),
         )
     }
 
@@ -559,52 +490,65 @@ impl App {
                 )
             }
         };
-        let mut settings = settings;
+        let mut app = Self::with_settings(settings, settings_status, Self::load_table_rows());
+        let task = app.start_table_save();
+        (app, task)
+    }
+
+    fn with_settings(
+        mut settings: AppConfig,
+        settings_status: Option<String>,
+        tables: Result<(TableRows, bool), String>,
+    ) -> Self {
         settings.palette = config::normalize_palette(&settings.palette);
         let max_chart_points_input = settings.max_chart_points.to_string();
-        let table_rows = Self::load_table_rows();
-        (
-            Self {
-                file_path: String::new(),
-                records: None,
-                parameters: Vec::new(),
-                parameter_groups: Vec::new(),
-                expanded_groups: std::collections::HashSet::new(),
-                param_search: String::new(),
-                active_charts: Vec::new(),
-                chart_zoom: HashMap::new(),
-                chart_pan_state: None,
-                cursor_time: None,
-                load_error: None,
-                is_loading: false,
-                chart_width: 1200.0,
-                chart_bounds: None,
-                active_sidebar: SidebarItem::GraphBuilder,
-                show_welcome: true,
-                show_log_info: false,
-                log_info_entries: Vec::new(),
-                log_info_search: String::new(),
-                settings,
-                settings_status,
-                max_chart_points_input,
-                active_table: TableId::Flights,
-                table_rows,
-                active_file_manager: None,
-                profile_registered: false,
-                profile_registration_name: String::new(),
-                profile_registration_email: String::new(),
-                profile_registration_password: String::new(),
-                profile_login_email: String::new(),
-                profile_login_password: String::new(),
-                profile_is_login_mode: false,
-                profile_name: String::new(),
-                profile_email: String::new(),
-                profile_bio: String::new(),
-                profile_avatar_path: None,
-                profile_status: None,
-            },
-            Task::none(),
-        )
+        let (table_rows, table_dirty, table_read_error) = match tables {
+            Ok((rows, migrated)) => (rows, migrated, None),
+            Err(error) => (TableRows::new(), false, Some(error)),
+        };
+        let profile = settings.local_profile.clone().unwrap_or_default();
+        Self {
+            file_path: String::new(),
+            records: None,
+            load_request_id: 0,
+            parse_in_flight: false,
+            pending_parse: None,
+            chart_request_id: 0,
+            chart_data: HashMap::new(),
+            parameters: Vec::new(),
+            parameter_groups: Vec::new(),
+            expanded_groups: std::collections::HashSet::new(),
+            param_search: String::new(),
+            active_charts: Vec::new(),
+            chart_zoom: HashMap::new(),
+            chart_pan_state: None,
+            cursor_time: None,
+            load_error: None,
+            is_loading: false,
+            chart_width: 1200.0,
+            chart_bounds: None,
+            active_sidebar: SidebarItem::GraphBuilder,
+            show_welcome: true,
+            show_log_info: false,
+            log_info_entries: Vec::new(),
+            log_info_search: String::new(),
+            settings,
+            settings_status,
+            max_chart_points_input,
+            active_table: TableId::Flights,
+            table_rows,
+            table_read_error,
+            table_save_error: None,
+            table_dirty,
+            table_save_in_flight: false,
+            close_after_save: None,
+            active_file_manager: None,
+            profile_name: profile.name,
+            profile_email: profile.email,
+            profile_bio: profile.bio,
+            profile_avatar_path: profile.avatar_path,
+            profile_status: None,
+        }
     }
 
     pub fn subscription(_state: &App) -> Subscription<Message> {
@@ -622,10 +566,14 @@ impl App {
             _ => None,
         });
         let resize = window::resize_events().map(Message::WindowResized);
-        Subscription::batch([global_events, resize])
+        Subscription::batch([
+            global_events,
+            resize,
+            window::close_requests().map(Message::WindowCloseRequested),
+        ])
     }
 
-    pub fn apply_parse_result(&mut self, path: PathBuf, result: Result<ParsedLog, String>) {
+    fn apply_parse_result(&mut self, path: PathBuf, result: Result<Arc<ParsedLog>, String>) {
         self.is_loading = false;
         match result {
             Ok(records) => {
@@ -635,6 +583,7 @@ impl App {
                 self.parameters = records.parameters().to_vec();
                 self.parameter_groups = records.parameter_groups().to_vec();
                 self.records = Some(records);
+                self.chart_data.clear();
                 self.log_info_entries = self
                     .records
                     .as_ref()
@@ -647,8 +596,7 @@ impl App {
                 self.chart_zoom.clear();
                 self.chart_pan_state = None;
                 self.expanded_groups.clear();
-                let (min_ts, _) = self.records.as_ref().unwrap().time_range();
-                self.cursor_time = Some(min_ts);
+                self.cursor_time = Some(0.0);
                 if self.chart_bounds.is_none() {
                     let chart_widget_width = compute_chart_widget_width(self.chart_width);
                     self.chart_bounds = Some((0.0, chart_widget_width));
@@ -657,26 +605,37 @@ impl App {
             Err(e) => {
                 log::error!("Parse failed: {}", e);
                 self.load_error = Some(e);
-                self.records = None;
-                self.parameters = Vec::new();
-                self.parameter_groups = Vec::new();
-                self.active_charts.clear();
-                self.chart_zoom.clear();
-                self.chart_pan_state = None;
-                self.log_info_entries.clear();
-                self.show_log_info = false;
-                self.log_info_search.clear();
             }
         }
     }
 
-    pub fn start_parse(path: PathBuf, language: Language) -> Task<Message> {
+    fn request_parse(&mut self, path: PathBuf) -> Task<Message> {
+        self.show_welcome = false;
+        self.active_sidebar = SidebarItem::GraphBuilder;
+        self.is_loading = true;
+        self.load_error = None;
+        self.load_request_id += 1;
+        self.pending_parse = Some((self.load_request_id, path));
+        self.start_pending_parse()
+    }
+
+    fn start_pending_parse(&mut self) -> Task<Message> {
+        if self.parse_in_flight {
+            return Task::none();
+        }
+        let Some((id, path)) = self.pending_parse.take() else {
+            return Task::none();
+        };
+        self.parse_in_flight = true;
+        let language = self.settings.language;
         log::info!("Loading log file: {}", path.display());
         Task::perform(
             async move {
                 let path_clone = path.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    parse_log(&path_clone.to_string_lossy()).map_err(|e| e.to_string())
+                    parse_log(&path_clone)
+                        .map(Arc::new)
+                        .map_err(|e| format!("{e:#}"))
                 })
                 .await
                 .unwrap_or_else(|_| {
@@ -686,19 +645,116 @@ impl App {
                 });
                 (path, result)
             },
-            Message::ParseComplete,
+            move |(path, result)| Message::ParseComplete(id, path, result),
+        )
+    }
+
+    fn chart_time_range(source: &dyn LogSource, field: &str) -> Option<(f64, f64)> {
+        Some((
+            0.0,
+            (source.series_end_ns(field)? as f64 / 1_000_000.0).max(0.001),
+        ))
+    }
+
+    pub fn chart_query(&self, field: &str) -> Option<ChartQuery> {
+        let source = self.records.as_deref()?;
+        let range = self
+            .chart_zoom
+            .get(field)
+            .copied()
+            .or_else(|| Self::chart_time_range(source, field))?;
+        let width = self.chart_bounds.map_or_else(
+            || compute_chart_widget_width(self.chart_width),
+            |(_, width)| width,
+        );
+        // A few pixels of resizing do not merit a new downsampling pass.
+        let width = (width as usize).div_ceil(128).saturating_mul(128);
+        let limit = self
+            .settings
+            .max_chart_points
+            .clamp(10, 100_000)
+            .min(width.saturating_mul(2).max(10));
+        Some(ChartQuery { range, limit })
+    }
+
+    pub fn chart_display(
+        &self,
+        field: &str,
+        query: ChartQuery,
+    ) -> (Option<&ChartPoints>, Option<&str>) {
+        let Some(data) = self.chart_data.get(field) else {
+            return (None, None);
+        };
+        let points = data.ready.as_ref().map(|(_, points)| points);
+        let error = data
+            .failed
+            .as_ref()
+            .filter(|(failed_query, _)| *failed_query == query)
+            .map(|(_, error)| error.as_str());
+        (points, error)
+    }
+
+    pub fn chart_sample(&self, field: &str, time_ms: f64) -> Option<f64> {
+        self.records
+            .as_ref()?
+            .sample_at(field, (time_ms * 1_000_000.0).round() as u64)
+    }
+
+    fn refresh_charts(&mut self) -> Task<Message> {
+        let active = self.active_charts.clone();
+        Task::batch(active.iter().map(|field| self.refresh_chart(field)))
+    }
+
+    fn refresh_chart(&mut self, field: &str) -> Task<Message> {
+        let Some(source) = self.records.clone() else {
+            return Task::none();
+        };
+        let Some(query) = self.chart_query(field) else {
+            return Task::none();
+        };
+        let data = self.chart_data.entry(field.to_owned()).or_default();
+        if data.pending.is_some()
+            || data
+                .ready
+                .as_ref()
+                .is_some_and(|(ready, _)| *ready == query)
+            || data
+                .failed
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed == query)
+        {
+            return Task::none();
+        }
+        self.chart_request_id += 1;
+        let id = self.chart_request_id;
+        data.pending = Some((id, query));
+        let field = field.to_owned();
+        let worker_field = field.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let start = (query.range.0 * 1_000_000.0).floor() as u64;
+                    let end = (query.range.1 * 1_000_000.0).ceil() as u64;
+                    source
+                        .query_series(&worker_field, start..=end, query.limit)
+                        .map(|points| {
+                            points
+                                .into_iter()
+                                .map(|(ns, value)| (ns as f64 / 1_000_000.0, value))
+                                .collect()
+                        })
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            },
+            move |result| Message::ChartLoaded(field.clone(), id, result),
         )
     }
 
     pub fn update(state: &mut App, message: Message) -> Task<Message> {
         match message {
-            Message::FileDropped(path) => {
-                state.show_welcome = false;
-                state.active_sidebar = SidebarItem::GraphBuilder;
-                state.is_loading = true;
-                state.load_error = None;
-                App::start_parse(path, state.settings.language)
-            }
+            Message::FileDropped(path) => state.request_parse(path),
             Message::OpenFilePicker => {
                 state.show_welcome = false;
                 state.active_sidebar = SidebarItem::GraphBuilder;
@@ -706,26 +762,41 @@ impl App {
             }
             Message::FileSelected(path) => {
                 if let Some(p) = path {
-                    state.show_welcome = false;
-                    state.active_sidebar = SidebarItem::GraphBuilder;
-                    state.is_loading = true;
-                    state.load_error = None;
-                    App::start_parse(p, state.settings.language)
+                    state.request_parse(p)
                 } else {
                     Task::none()
                 }
             }
-            Message::ParseComplete((path, result)) => {
-                state.apply_parse_result(path, result);
+            Message::ParseComplete(id, path, result) => {
+                state.parse_in_flight = false;
+                if id == state.load_request_id {
+                    state.apply_parse_result(path, result);
+                }
+                state.start_pending_parse()
+            }
+            Message::ChartLoaded(field, id, result) => {
+                let Some(data) = state.chart_data.get_mut(&field) else {
+                    return Task::none();
+                };
+                if let Some((pending_id, query)) = data.pending {
+                    if pending_id == id {
+                        data.pending = None;
+                        match result {
+                            Ok(points) => {
+                                data.ready = Some((query, points));
+                                data.failed = None;
+                            }
+                            Err(error) => data.failed = Some((query, error)),
+                        }
+                        return state.refresh_chart(&field);
+                    }
+                }
                 Task::none()
             }
             Message::AddChart(param) => {
                 if !state.active_charts.contains(&param) {
-                    if let Some(ref records) = state.records {
-                        let _ = records.validate_param_series(param.as_str());
-                    }
-                    log::debug!("Added chart: {}", param);
-                    state.active_charts.push(param);
+                    state.active_charts.push(param.clone());
+                    return state.refresh_chart(&param);
                 }
                 Task::none()
             }
@@ -734,6 +805,7 @@ impl App {
                     let param = state.active_charts[idx].clone();
                     state.active_charts.remove(idx);
                     state.chart_zoom.remove(&param);
+                    state.chart_data.remove(&param);
                     Task::none()
                 } else {
                     Task::none()
@@ -747,7 +819,7 @@ impl App {
                 state.chart_width = size.width;
                 let chart_widget_width = compute_chart_widget_width(size.width);
                 state.chart_bounds = Some((0.0, chart_widget_width));
-                Task::none()
+                state.refresh_charts()
             }
             Message::ParamSearchChanged(s) => {
                 state.param_search = s;
@@ -772,7 +844,8 @@ impl App {
                 let Some(ref records) = state.records else {
                     return Task::none();
                 };
-                let Some((data_min, data_max)) = records.chart_time_range(&param) else {
+                let Some((data_min, data_max)) = Self::chart_time_range(records.as_ref(), &param)
+                else {
                     return Task::none();
                 };
                 let full_range = (data_max - data_min).max(0.001);
@@ -787,7 +860,7 @@ impl App {
                     .unwrap_or((data_min, data_max));
                 let current_range = (v_end - v_start).max(0.001);
                 let zoom_factor = if delta_y > 0.0 { 1.0 / 1.15 } else { 1.15 };
-                let new_range = (current_range * zoom_factor).clamp(full_range * 0.01, full_range);
+                let new_range = (current_range * zoom_factor).clamp(0.001, full_range);
                 let half = new_range / 2.0;
                 let mut new_start = pivot - half;
                 let mut new_end = pivot + half;
@@ -807,9 +880,9 @@ impl App {
                 if (new_end - new_start) >= full_range * 0.99 {
                     state.chart_zoom.remove(&param);
                 } else {
-                    state.chart_zoom.insert(param, (new_start, new_end));
+                    state.chart_zoom.insert(param.clone(), (new_start, new_end));
                 }
-                Task::none()
+                state.refresh_chart(&param)
             }
             Message::ChartPanStart(param) => {
                 if state.chart_zoom.contains_key(&param) {
@@ -826,7 +899,9 @@ impl App {
                     let Some(ref records) = state.records else {
                         return Task::none();
                     };
-                    let Some((data_min, data_max)) = records.chart_time_range(&param) else {
+                    let Some((data_min, data_max)) =
+                        Self::chart_time_range(records.as_ref(), &param)
+                    else {
                         return Task::none();
                     };
                     let Some((v_start, v_end)) = state.chart_zoom.get(&param).copied() else {
@@ -843,7 +918,8 @@ impl App {
                         new_end = data_max;
                         new_start = (data_max - current_range).max(data_min);
                     }
-                    state.chart_zoom.insert(param, (new_start, new_end));
+                    state.chart_zoom.insert(param.clone(), (new_start, new_end));
+                    return state.refresh_chart(&param);
                 }
                 Task::none()
             }
@@ -893,8 +969,7 @@ impl App {
                     .filter(|v| *v >= 10 && *v <= 100_000);
                 if let Some(parsed_points) = parsed_points {
                     state.settings.max_chart_points = parsed_points;
-                    state.settings_status = None;
-                    state.save_settings()
+                    Task::batch([state.save_settings(), state.refresh_charts()])
                 } else {
                     state.settings_status = Some(
                         state
@@ -932,192 +1007,151 @@ impl App {
                 Task::none()
             }
             Message::TableAddRow(table) => {
-                let schema = table_schema(table);
-                let mut row_cells = HashMap::new();
-                for column in schema.columns {
-                    row_cells.insert(column.name.to_string(), String::new());
+                if state.table_read_error.is_some() {
+                    return Task::none();
                 }
+                let id = match RecordId::new() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        state.table_save_error = Some(error.to_string());
+                        return Task::none();
+                    }
+                };
+                let cells = table_schema(table)
+                    .columns
+                    .iter()
+                    .map(|column| (column.name.to_owned(), String::new()))
+                    .collect();
                 state.table_rows.entry(table).or_default().push(TableRow {
-                    cells: row_cells,
+                    id,
+                    cells,
                     files: Vec::new(),
                 });
-                App::save_table_data_task(state.table_rows.clone())
+                state.table_changed()
             }
-            Message::TableRemoveRow(table, row_index) => {
-                if let Some(rows) = state.table_rows.get_mut(&table) {
-                    if row_index < rows.len() {
-                        rows.remove(row_index);
-                        if let Some(active) = state.active_file_manager {
-                            if active.table == table && active.row_index == row_index {
-                                state.active_file_manager = None;
-                            } else if active.table == table && active.row_index > row_index {
-                                state.active_file_manager = Some(TableFileManagerTarget {
-                                    table,
-                                    row_index: active.row_index - 1,
-                                });
-                            }
-                        }
-                    }
+            Message::TableRemoveRow(table, row_id) => {
+                let Some(rows) = state.table_rows.get_mut(&table) else {
+                    return Task::none();
+                };
+                let Some(index) = rows.iter().position(|row| row.id == row_id) else {
+                    return Task::none();
+                };
+                rows.remove(index);
+                if state
+                    .active_file_manager
+                    .is_some_and(|target| target.table == table && target.row_id == row_id)
+                {
+                    state.active_file_manager = None;
                 }
-                App::save_table_data_task(state.table_rows.clone())
+                state.table_changed()
             }
             Message::TableCellChanged {
                 table,
-                row_index,
+                row_id,
                 column,
                 value,
             } => {
-                if let Some(rows) = state.table_rows.get_mut(&table) {
-                    if let Some(row) = rows.get_mut(row_index) {
-                        row.cells.insert(column, value);
-                    }
+                let Some(row) = state.table_row_mut(table, row_id) else {
+                    return Task::none();
+                };
+                if row.cells.get(&column) == Some(&value) {
+                    return Task::none();
                 }
-                App::save_table_data_task(state.table_rows.clone())
+                row.cells.insert(column, value);
+                state.table_changed()
             }
-            Message::TableOpenFileManager(table, row_index) => {
-                state.active_file_manager = Some(TableFileManagerTarget { table, row_index });
+            Message::TableOpenFileManager(table, row_id) => {
+                state.active_file_manager = Some(TableFileManagerTarget { table, row_id });
                 Task::none()
             }
             Message::TableCloseFileManager => {
                 state.active_file_manager = None;
                 Task::none()
             }
-            Message::TableAddFiles(table, row_index) => {
-                App::open_table_files_picker_task(table, row_index, state.settings.language)
+            Message::TableAddFiles(table, row_id) => {
+                App::open_table_files_picker_task(table, row_id, state.settings.language)
             }
-            Message::TableFilesSelected(table, row_index, files) => {
-                if let Some(rows) = state.table_rows.get_mut(&table) {
-                    if let Some(row) = rows.get_mut(row_index) {
-                        for path in files {
-                            let path_string = path.to_string_lossy().to_string();
-                            if !row.files.iter().any(|existing| existing == &path_string) {
-                                row.files.push(path_string);
-                            }
+            Message::TableFilesSelected(table, row_id, files) => {
+                let Some(row) = state.table_row_mut(table, row_id) else {
+                    return Task::none();
+                };
+                let mut attachments: Vec<Attachment> = Vec::new();
+                for local_path in files {
+                    if row
+                        .files
+                        .iter()
+                        .chain(&attachments)
+                        .any(|file| file.local_path == local_path)
+                    {
+                        continue;
+                    }
+                    match RecordId::new() {
+                        Ok(id) => attachments.push(Attachment { id, local_path }),
+                        Err(error) => {
+                            state.table_save_error = Some(error.to_string());
+                            return Task::none();
                         }
                     }
                 }
-                App::save_table_data_task(state.table_rows.clone())
-            }
-            Message::TableRemoveFile(table, row_index, file_index) => {
-                if let Some(rows) = state.table_rows.get_mut(&table) {
-                    if let Some(row) = rows.get_mut(row_index) {
-                        if file_index < row.files.len() {
-                            row.files.remove(file_index);
-                        }
-                    }
-                }
-                App::save_table_data_task(state.table_rows.clone())
-            }
-            Message::TableOpenFileInGraph(table, row_index, file_index) => {
-                let Some(rows) = state.table_rows.get(&table) else {
-                    return Task::none();
-                };
-                let Some(row) = rows.get(row_index) else {
-                    return Task::none();
-                };
-                let Some(path_string) = row.files.get(file_index) else {
-                    return Task::none();
-                };
-                let path = PathBuf::from(path_string);
-                if !path.exists() {
-                    state.load_error = Some(localized_format!(
-                        state.settings.language,
-                        "File not found: {}",
-                        "Файл не найден: {}",
-                        path.display()
-                    ));
+                if attachments.is_empty() {
                     return Task::none();
                 }
-                state.show_welcome = false;
-                state.active_sidebar = SidebarItem::GraphBuilder;
-                state.is_loading = true;
-                state.load_error = None;
-                App::start_parse(path, state.settings.language)
+                row.files.extend(attachments);
+                state.table_changed()
+            }
+            Message::TableRemoveFile(table, row_id, file_id) => {
+                let Some(row) = state.table_row_mut(table, row_id) else {
+                    return Task::none();
+                };
+                let Some(index) = row.files.iter().position(|file| file.id == file_id) else {
+                    return Task::none();
+                };
+                row.files.remove(index);
+                state.table_changed()
+            }
+            Message::TableOpenFileInGraph(table, row_id, file_id) => {
+                let Some(path) = state
+                    .table_rows
+                    .get(&table)
+                    .and_then(|rows| rows.iter().find(|row| row.id == row_id))
+                    .and_then(|row| row.files.iter().find(|file| file.id == file_id))
+                    .map(|file| file.local_path.clone())
+                else {
+                    return Task::none();
+                };
+                state.request_parse(path)
             }
             Message::SaveTableDataFinished(result) => {
-                if let Err(e) = result {
-                    log::warn!("{}", e);
+                state.table_save_in_flight = false;
+                match result {
+                    Ok(()) if state.table_dirty => state.start_table_save(),
+                    Ok(()) => {
+                        state.table_save_error = None;
+                        state
+                            .close_after_save
+                            .take()
+                            .map_or_else(Task::none, window::close)
+                    }
+                    Err(error) => {
+                        state.table_dirty = true;
+                        state.table_save_error = Some(error);
+                        Task::none()
+                    }
                 }
-                Task::none()
             }
-            Message::ProfileRegistrationNameChanged(value) => {
-                state.profile_registration_name = value;
-                Task::none()
-            }
-            Message::ProfileRegistrationEmailChanged(value) => {
-                state.profile_registration_email = value;
-                Task::none()
-            }
-            Message::ProfileRegistrationPasswordChanged(value) => {
-                state.profile_registration_password = value;
-                Task::none()
-            }
-            Message::ProfileLoginEmailChanged(value) => {
-                state.profile_login_email = value;
-                Task::none()
-            }
-            Message::ProfileLoginPasswordChanged(value) => {
-                state.profile_login_password = value;
-                Task::none()
-            }
-            Message::ProfileSwitchToLogin => {
-                state.profile_is_login_mode = true;
-                state.profile_status = None;
-                Task::none()
-            }
-            Message::ProfileSwitchToRegistration => {
-                state.profile_is_login_mode = false;
-                state.profile_status = None;
-                Task::none()
-            }
-            Message::ProfileRegisterSubmitted => {
-                let name = state.profile_registration_name.trim();
-                let email = state.profile_registration_email.trim();
-                let password = state.profile_registration_password.trim();
-                if name.is_empty() || email.is_empty() || password.is_empty() {
-                    state.profile_status = Some(ProfileStatus::MissingRegistrationFields);
-                    return Task::none();
+            Message::RetryTableSave => state.start_table_save(),
+            Message::WindowCloseRequested(id) => {
+                if state.table_save_in_flight || state.table_dirty {
+                    state.close_after_save = Some(id);
+                    state.start_table_save()
+                } else {
+                    window::close(id)
                 }
-                if !email.contains('@') {
-                    state.profile_status = Some(ProfileStatus::InvalidEmail);
-                    return Task::none();
-                }
-                state.profile_registered = true;
-                state.profile_is_login_mode = false;
-                state.profile_name = name.to_string();
-                state.profile_email = email.to_string();
-                state.profile_registration_password.clear();
-                state.profile_bio.clear();
-                state.profile_status = Some(ProfileStatus::Created);
-                Task::none()
             }
-            Message::ProfileLoginSubmitted => {
-                let email = state.profile_login_email.trim();
-                let password = state.profile_login_password.trim();
-                if email.is_empty() || password.is_empty() {
-                    state.profile_status = Some(ProfileStatus::MissingCredentials);
-                    return Task::none();
-                }
-                if !email.contains('@') {
-                    state.profile_status = Some(ProfileStatus::InvalidEmail);
-                    return Task::none();
-                }
-
-                state.profile_registered = true;
-                state.profile_is_login_mode = true;
-                if state.profile_name.trim().is_empty() {
-                    state.profile_name = email
-                        .split('@')
-                        .next()
-                        .filter(|value| !value.trim().is_empty())
-                        .unwrap_or(state.settings.language.text("User", "Пользователь"))
-                        .to_string();
-                }
-                state.profile_email = email.to_string();
-                state.profile_login_password.clear();
-                state.profile_status = Some(ProfileStatus::SignedIn);
-                Task::none()
-            }
+            Message::DiscardUnsavedTablesAndClose => state
+                .close_after_save
+                .take()
+                .map_or_else(Task::none, window::close),
             Message::ProfileNameChanged(value) => {
                 state.profile_name = value;
                 Task::none()
@@ -1144,18 +1178,40 @@ impl App {
                     state.profile_status = Some(ProfileStatus::InvalidEmail);
                     return Task::none();
                 }
-                state.profile_status = Some(ProfileStatus::Saved);
+                let mut settings = state.settings.clone();
+                settings.local_profile = Some(LocalProfile {
+                    name: state.profile_name.trim().to_owned(),
+                    email: state.profile_email.trim().to_owned(),
+                    bio: state.profile_bio.clone(),
+                    avatar_path: state.profile_avatar_path.clone(),
+                });
+                state.profile_status = Some(match config::save_config(&settings) {
+                    Ok(()) => {
+                        state.settings = settings;
+                        ProfileStatus::Saved
+                    }
+                    Err(error) => {
+                        log::warn!("{error}");
+                        ProfileStatus::SaveFailed
+                    }
+                });
                 Task::none()
             }
             Message::EscapeToWelcome => {
                 state.show_welcome = true;
                 state.active_file_manager = None;
+                state.load_request_id += 1;
+                state.pending_parse = None;
+                state.is_loading = false;
                 Task::none()
             }
         }
     }
 
     pub fn view(&self) -> iced::Element<'_, Message> {
+        if self.close_after_save.is_some() && self.table_save_error.is_some() {
+            return crate::ui::table_view(self);
+        }
         if self.is_loading {
             return loading_view(self);
         }
@@ -1174,5 +1230,163 @@ impl App {
             SidebarItem::Profile => profile_view(self),
             SidebarItem::Settings => settings_view(self),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::with_settings(AppConfig::default(), None, Ok((TableRows::new(), false)))
+    }
+
+    #[test]
+    fn chart_keeps_its_last_rendered_points_during_zoom_and_resize() {
+        let mut app = app();
+        let field = "GPS.Lat";
+        app.records = Some(Arc::<ParsedLog>::default());
+        app.settings.max_chart_points = 5_000;
+        app.chart_zoom.insert(field.into(), (0.0, 100.0));
+        let _ = App::update(&mut app, Message::AddChart(field.into()));
+        let (id, first_query) = app.chart_data[field].pending.unwrap();
+        assert_eq!(app.chart_display(field, first_query), (None, None));
+        let first_points: ChartPoints = Arc::from([(0.0, 0.0), (100.0, 1.0)]);
+        let _ = App::update(
+            &mut app,
+            Message::ChartLoaded(field.into(), id, Ok(first_points.clone())),
+        );
+
+        app.chart_zoom.insert(field.into(), (10.0, 70.0));
+        let _ = app.refresh_chart(field);
+        let (zoom_id, zoom_query) = app.chart_data[field].pending.unwrap();
+        assert_eq!(
+            app.chart_display(field, zoom_query),
+            (Some(&first_points), None)
+        );
+
+        let window = window::Id::unique();
+        let _ = App::update(
+            &mut app,
+            Message::WindowResized((window, iced::Size::new(1500.0, 900.0))),
+        );
+        let resized_query = app.chart_query(field).unwrap();
+        assert_ne!(zoom_query.limit, resized_query.limit);
+        assert_eq!(
+            app.chart_display(field, resized_query),
+            (Some(&first_points), None)
+        );
+        let _ = App::update(
+            &mut app,
+            Message::WindowResized((window, iced::Size::new(1501.0, 901.0))),
+        );
+        assert_eq!(app.chart_query(field), Some(resized_query));
+        assert_eq!(app.chart_data[field].pending, Some((zoom_id, zoom_query)));
+
+        let zoom_points: ChartPoints = Arc::from([(10.0, 0.25), (70.0, 0.75)]);
+        let _ = App::update(
+            &mut app,
+            Message::ChartLoaded(field.into(), zoom_id, Ok(zoom_points.clone())),
+        );
+        let (resize_id, pending_resize) = app.chart_data[field].pending.unwrap();
+        assert_eq!(pending_resize, resized_query);
+        assert_eq!(
+            app.chart_display(field, resized_query),
+            (Some(&zoom_points), None)
+        );
+
+        let _ = App::update(
+            &mut app,
+            Message::ChartLoaded(field.into(), resize_id, Err("read error".into())),
+        );
+        assert!(app.chart_data[field].pending.is_none());
+        assert_eq!(
+            app.chart_display(field, resized_query),
+            (Some(&zoom_points), Some("read error"))
+        );
+    }
+
+    #[test]
+    fn stale_open_result_cannot_replace_or_clear_the_latest_recording() {
+        let mut app = app();
+        let first = PathBuf::from("first.ulg");
+        let latest = PathBuf::from("latest.ulg");
+        let _first_task = App::update(&mut app, Message::FileDropped(first.clone()));
+        let first_id = app.load_request_id;
+        let _latest_task = App::update(&mut app, Message::FileDropped(latest.clone()));
+        let latest_id = app.load_request_id;
+        assert_eq!(app.pending_parse, Some((latest_id, latest.clone())));
+
+        let _ = App::update(
+            &mut app,
+            Message::ParseComplete(first_id, first, Err("failed".into())),
+        );
+        assert!(app.is_loading);
+        assert!(app.load_error.is_none());
+        assert!(app.pending_parse.is_none());
+
+        let _ = App::update(
+            &mut app,
+            Message::ParseComplete(latest_id, latest, Ok(Arc::default())),
+        );
+        assert_eq!(app.file_path, "latest.ulg");
+        assert!(app.records.is_some());
+
+        let _ = App::update(&mut app, Message::FileDropped(PathBuf::from("invalid.ulg")));
+        let current = app.load_request_id;
+        let _ = App::update(
+            &mut app,
+            Message::ParseComplete(current, PathBuf::from("invalid.ulg"), Err("bad log".into())),
+        );
+        assert_eq!(app.file_path, "latest.ulg");
+        assert_eq!(app.load_error.as_deref(), Some("bad log"));
+    }
+
+    #[test]
+    fn table_edits_queue_the_latest_snapshot_behind_an_active_write() {
+        let mut app = app();
+        let _first_save = App::update(&mut app, Message::TableAddRow(TableId::Flights));
+        let id = app.table_rows[&TableId::Flights][0].id;
+        for value in ["old", "latest"] {
+            let _ = App::update(
+                &mut app,
+                Message::TableCellChanged {
+                    table: TableId::Flights,
+                    row_id: id,
+                    column: "note".into(),
+                    value: value.into(),
+                },
+            );
+            assert!(app.table_save_in_flight);
+            assert!(app.table_dirty);
+        }
+        let _ = App::update(&mut app, Message::SaveTableDataFinished(Ok(())));
+        assert!(app.table_save_in_flight);
+        assert!(!app.table_dirty);
+        assert_eq!(app.table_rows[&TableId::Flights][0].cells["note"], "latest");
+        let _ = App::update(
+            &mut app,
+            Message::SaveTableDataFinished(Err("disk full".into())),
+        );
+        assert!(app.table_dirty);
+        assert_eq!(app.table_save_error.as_deref(), Some("disk full"));
+        let _ = App::update(&mut app, Message::RetryTableSave);
+        let _ = App::update(&mut app, Message::SaveTableDataFinished(Ok(())));
+        assert!(!app.table_dirty);
+        assert!(app.table_save_error.is_none());
+    }
+
+    #[test]
+    fn attachment_dialog_result_for_a_deleted_row_cannot_attach_to_its_neighbor() {
+        let mut app = app();
+        let _ = App::update(&mut app, Message::TableAddRow(TableId::Flights));
+        let _ = App::update(&mut app, Message::TableAddRow(TableId::Flights));
+        let removed = app.table_rows[&TableId::Flights][0].id;
+        let _ = App::update(&mut app, Message::TableRemoveRow(TableId::Flights, removed));
+        let _ = App::update(
+            &mut app,
+            Message::TableFilesSelected(TableId::Flights, removed, vec![PathBuf::from("new.ulg")]),
+        );
+        assert!(app.table_rows[&TableId::Flights][0].files.is_empty());
     }
 }

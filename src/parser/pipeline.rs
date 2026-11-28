@@ -1,20 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::data::{is_timestamp_field, LogInfoEntry, LogInfoKind, ParamGroup, ParsedLog};
 
 use super::ulog;
 use flightlog_core::{Log, ReadOptions};
 
-fn is_ulog_file(filename: &str) -> bool {
-    std::path::Path::new(filename)
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("ulg"))
-        .unwrap_or(false)
-}
-
-fn finish_parsed_log(
+pub(super) fn finish_parsed_log(
     mut series: HashMap<String, Vec<(u64, f64)>>,
     mut info_entries: Vec<LogInfoEntry>,
 ) -> ParsedLog {
@@ -23,23 +17,18 @@ fn finish_parsed_log(
 
     for data in series.values_mut() {
         data.sort_by_key(|(ns, _)| *ns);
-        for &(ns, _) in data.iter() {
-            min_ns = min_ns.min(ns);
-            max_ns = max_ns.max(ns);
+        if let (Some(&(first, _)), Some(&(last, _))) = (data.first(), data.last()) {
+            min_ns = min_ns.min(first);
+            max_ns = max_ns.max(last);
         }
     }
 
-    let time_range = if min_ns <= max_ns {
-        (min_ns as f64 / 1_000_000.0, max_ns as f64 / 1_000_000.0)
-    } else {
-        (0.0, 1.0)
-    };
-
-    let parameters: Vec<String> = series
+    let mut parameters: Vec<String> = series
         .iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(k, _)| k.clone())
         .collect();
+    parameters.sort();
 
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for p in &parameters {
@@ -63,26 +52,36 @@ fn finish_parsed_log(
 
     ParsedLog {
         series,
-        time_range,
+        source_time_range: (min_ns <= max_ns).then_some((min_ns, max_ns)),
         parameters,
         parameter_groups,
         info_entries,
     }
 }
 
-pub fn parse_log(filename: &str) -> Result<ParsedLog> {
-    if is_ulog_file(filename) {
-        return ulog::parse_ulog_columnar(filename);
+pub fn parse_log(path: &Path) -> Result<ParsedLog> {
+    if let Some(extension) = path.extension() {
+        if extension.eq_ignore_ascii_case("ulg") {
+            return ulog::parse_ulog_columnar(path);
+        }
+        if !extension.eq_ignore_ascii_case("bin") {
+            anyhow::bail!("Unsupported log format: {}", path.display());
+        }
+    } else {
+        anyhow::bail!("Missing log file extension: {}", path.display());
     }
-    log::debug!("Parsing ArduPilot log: {}", filename);
-    let bytes = std::fs::read(filename)?;
-    let log = Log::read(
-        &bytes,
-        &ReadOptions {
-            keep_order: true,
-            ..ReadOptions::default()
-        },
-    )?;
+    log::debug!("Parsing ArduPilot log: {}", path.display());
+    let log = {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
+        Log::read(
+            &bytes,
+            &ReadOptions {
+                keep_order: true,
+                ..ReadOptions::default()
+            },
+        )?
+    };
     let mut series_names: Vec<String> = Vec::new();
     let mut series_values: Vec<Vec<(u64, f64)>> = Vec::new();
     let mut series_idx_by_table: Vec<Vec<Option<usize>>> = Vec::new();
@@ -109,7 +108,7 @@ pub fn parse_log(filename: &str) -> Result<ParsedLog> {
         let (table, row) = (&log.tables()[t as usize], row as usize);
         let current_ts = match table.column("TimeUS").and_then(|c| c.data.get_f64(row)) {
             Some(us) if us > 0.0 => {
-                last_timestamp = us as u64 * 1000;
+                last_timestamp = (us as u64).checked_mul(1000).unwrap_or(last_timestamp);
                 last_timestamp
             }
             _ => last_timestamp,
@@ -124,13 +123,19 @@ pub fn parse_log(filename: &str) -> Result<ParsedLog> {
         }
     }
 
+    let mut info_entries = Vec::new();
     if !log.integrity.is_clean() {
         log::warn!(
             "{}: skipped {} damaged bytes in {} regions",
-            filename,
+            path.display(),
             log.integrity.skipped_bytes,
             log.integrity.skipped_region_count
         );
+        info_entries.push(LogInfoEntry {
+            kind: LogInfoKind::Metadata,
+            name: "integrity.skipped_bytes".to_owned(),
+            value: log.integrity.skipped_bytes.to_string(),
+        });
     }
     let parm_values: BTreeMap<String, String> = log
         .params
@@ -144,7 +149,6 @@ pub fn parse_log(filename: &str) -> Result<ParsedLog> {
         series_values.iter().filter(|v| !v.is_empty()).count()
     );
 
-    let mut info_entries = Vec::new();
     info_entries.push(LogInfoEntry {
         kind: LogInfoKind::Metadata,
         name: "log.format".to_string(),
@@ -164,7 +168,7 @@ pub fn parse_log(filename: &str) -> Result<ParsedLog> {
     }
 
     let mut series: HashMap<String, Vec<(u64, f64)>> = HashMap::with_capacity(series_names.len());
-    for (name, values) in series_names.into_iter().zip(series_values.into_iter()) {
+    for (name, values) in series_names.into_iter().zip(series_values) {
         if !values.is_empty() {
             series.insert(name, values);
         }
@@ -179,7 +183,7 @@ mod tests {
 
     #[test]
     fn test_parse_log_nonexistent() {
-        let result = parse_log("/nonexistent/path/log.bin");
+        let result = parse_log(Path::new("/nonexistent/path/log.bin"));
         assert!(result.is_err());
     }
 
@@ -211,7 +215,7 @@ mod tests {
 
         let path = std::env::temp_dir().join("rokku_dataflash_test.bin");
         std::fs::write(&path, &bytes).unwrap();
-        let parsed = parse_log(path.to_str().unwrap()).unwrap();
+        let parsed = parse_log(&path).unwrap();
         let _ = std::fs::remove_file(&path);
 
         let lat = &parsed.series["GPS.Lat"];

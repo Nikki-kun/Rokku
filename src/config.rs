@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::data::MAX_CHART_POINTS;
 use crate::language::{localized_format, Language};
+use rokku::data::MAX_CHART_POINTS;
 
 pub const AVAILABLE_PALETTES: &[&str] = &["gruvbox", "onedark"];
 
@@ -25,6 +25,16 @@ pub struct AppConfig {
     pub server_address: String,
     pub strict_table_file_binding: bool,
     pub max_chart_points: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_profile: Option<LocalProfile>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct LocalProfile {
+    pub name: String,
+    pub email: String,
+    pub bio: String,
+    pub avatar_path: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -35,6 +45,7 @@ impl Default for AppConfig {
             server_address: "http://127.0.0.1:8080".to_string(),
             strict_table_file_binding: false,
             max_chart_points: MAX_CHART_POINTS,
+            local_profile: None,
         }
     }
 }
@@ -111,7 +122,7 @@ pub fn save_config(config: &AppConfig) -> Result<(), String> {
             e
         )
     })?;
-    fs::write(&path, raw).map_err(|e| {
+    crate::storage::replace_file(&path, raw.as_bytes()).map_err(|e| {
         localized_format!(
             language,
             "Could not save configuration {}: {}",
@@ -147,6 +158,12 @@ mod tests {
             server_address: "http://localhost:9000".to_string(),
             strict_table_file_binding: true,
             max_chart_points: 12345,
+            local_profile: Some(LocalProfile {
+                name: "Operator".into(),
+                email: "operator@example.org".into(),
+                bio: "Local profile".into(),
+                avatar_path: Some("avatar.png".into()),
+            }),
         };
 
         let raw = toml::to_string_pretty(&cfg).expect("serialize config");
@@ -157,6 +174,10 @@ mod tests {
         assert_eq!(parsed.server_address, "http://localhost:9000");
         assert!(parsed.strict_table_file_binding);
         assert_eq!(parsed.max_chart_points, 12345);
+        let profile = parsed.local_profile.unwrap();
+        assert_eq!(profile.name, "Operator");
+        assert_eq!(profile.email, "operator@example.org");
+        assert_eq!(profile.avatar_path.as_deref(), Some("avatar.png"));
     }
 
     #[test]
@@ -171,5 +192,6 @@ mod tests {
         assert_eq!(config.language, Language::English);
         assert_eq!(config.palette, "onedark");
         assert_eq!(config.max_chart_points, 12345);
+        assert!(config.local_profile.is_none());
     }
 }
