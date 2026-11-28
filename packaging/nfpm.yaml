@@ -1,0 +1,25 @@
+name: rokku
+arch: ${PACKAGE_ARCH}
+platform: linux
+version: ${PACKAGE_VERSION}
+release: ${PACKAGE_RELEASE}
+section: utils
+priority: optional
+maintainer: Rokku project
+homepage: https://github.com/Nikki-kun/Rokku
+license: LicenseRef-Unspecified
+description: |-
+  Desktop flight log viewer for ArduPilot and PX4
+  Open ArduPilot DataFlash and PX4 ULog files, browse parameters,
+  and compare flight data in interactive charts.
+recommends:
+  - mesa-vulkan-drivers
+contents:
+  - src: ./rokku
+    dst: /usr/bin/rokku
+    file_info:
+      mode: 0755
+  - src: ./rokku.desktop
+    dst: /usr/share/applications/rokku.desktop
+    file_info:
+      mode: 0644

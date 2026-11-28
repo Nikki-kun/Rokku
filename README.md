@@ -24,6 +24,40 @@ cargo run --release
 
 Run `cargo test --no-default-features --lib` to check the shared log reader without the desktop dependencies.
 
+## Release builds
+
+Build both Linux packages and export them directly to `dist/`. Docker Desktop
+must be running in Linux containers mode on Windows.
+
+```sh
+docker buildx build --platform linux/amd64 --output type=local,dest=dist/linux/amd64 .
+```
+
+For Linux ARM64, use `--platform linux/arm64` and `dest=dist/linux/arm64`.
+The builder must support the target platform, either natively or via emulation.
+Use `--target deb` or `--target rpm` to export a single package format.
+The Linux binaries are built on Debian 12 (Bookworm). nFPM gets the version
+from Cargo and uses package revision `1` by default. To repackage an existing
+version, pass `--build-arg PACKAGE_RELEASE=2`.
+
+On Windows, install the MSVC C++ build tools and Windows SDK. Run the script
+from the repository root in PowerShell.
+
+```powershell
+.\packaging\build-windows.ps1
+```
+
+The default output is a versioned x64 executable in `dist/windows`. For ARM64,
+install the `aarch64-pc-windows-msvc` Rust target and ARM64 MSVC build tools,
+then pass `-Target aarch64-pc-windows-msvc`. Use `-OutputDirectory` to choose
+another destination.
+
+Upload each `.deb`, `.rpm`, or `.exe` with its matching `.sha256` file to the
+GitHub release. Each checksum file lists the SHA-256 digest and asset name.
+On Linux, verify a downloaded asset by placing both files in the same directory
+and running `sha256sum --check <asset-name>.sha256` there. On Windows, use
+`Get-FileHash -Algorithm SHA256 -LiteralPath <asset-name>` and compare the digest.
+
 ## Usage
 
 1. Launch Rokku
