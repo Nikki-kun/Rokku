@@ -82,12 +82,13 @@ pub fn config_path() -> PathBuf {
 
 pub fn load_config() -> Result<AppConfig, String> {
     let path = config_path();
-    if !path.exists() {
-        log::debug!("Config file not found, using defaults: {}", path.display());
-        return Ok(AppConfig::default());
-    }
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("Could not read {}: {}", path.display(), e))?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AppConfig::default());
+        }
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
+    };
     let parsed = toml::from_str::<AppConfig>(&raw)
         .map_err(|e| format!("Invalid configuration in {}: {}", path.display(), e))?;
     log::debug!("Loaded config from {}", path.display());

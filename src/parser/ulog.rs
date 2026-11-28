@@ -31,6 +31,10 @@ fn parse_ulog(reader: impl std::io::Read) -> Result<ParsedLog> {
             skipped_timestamps += sub.data.first().map_or(0, Vec::len);
             continue;
         };
+        let mut outputs: Vec<_> = fields
+            .iter()
+            .map(|field| SeriesOutput::new(format!("{stream}.{}", field.field_name)))
+            .collect();
         for (sample_index, timestamp) in timestamps.iter().enumerate() {
             let Some(time_ns) = ulog_value_to_timestamp_ns(timestamp) else {
                 skipped_timestamps += 1;
@@ -42,8 +46,7 @@ fn parse_ulog(reader: impl std::io::Read) -> Result<ParsedLog> {
                 }
                 if let Some(value) = values.get(sample_index) {
                     append_value(
-                        &mut series,
-                        format!("{stream}.{}", field.field_name),
+                        &mut outputs[column_index],
                         value,
                         field,
                         parser.formats(),
@@ -51,6 +54,9 @@ fn parse_ulog(reader: impl std::io::Read) -> Result<ParsedLog> {
                     );
                 }
             }
+        }
+        for output in outputs {
+            output.collect_into(&mut series);
         }
     }
 
@@ -103,38 +109,78 @@ fn ulog_value_to_timestamp_ns(value: &ULogValue) -> Option<u64> {
     micros.checked_mul(1000)
 }
 
-fn append_value(
-    series: &mut HashMap<String, Vec<Sample>>,
+struct SeriesOutput {
     path: String,
+    samples: Vec<Sample>,
+    children: Vec<SeriesOutput>,
+}
+
+impl SeriesOutput {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            samples: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, time: u64, value: f64) {
+        if value.is_finite() {
+            self.samples.push((time, value));
+        }
+    }
+
+    fn array_element(&mut self, index: usize) -> &mut Self {
+        if index == self.children.len() {
+            self.children
+                .push(Self::new(format!("{}[{index}]", self.path)));
+        }
+        &mut self.children[index]
+    }
+
+    fn collect_into(self, series: &mut HashMap<String, Vec<Sample>>) {
+        if !self.samples.is_empty() {
+            match series.entry(self.path) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(self.samples);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().extend(self.samples)
+                }
+            }
+        }
+        for child in self.children {
+            child.collect_into(series);
+        }
+    }
+}
+
+fn append_value(
+    output: &mut SeriesOutput,
     value: &ULogValue,
     field: &Field,
     formats: &HashMap<String, FormatMessage>,
     time_ns: u64,
 ) {
-    let mut push = |name, value: f64| {
-        if value.is_finite() {
-            series.entry(name).or_default().push((time_ns, value));
-        }
-    };
     macro_rules! array {
         ($values:expr, $convert:expr) => {
             for (index, &value) in $values.iter().enumerate() {
-                push(format!("{path}[{index}]"), $convert(value));
+                output.array_element(index).push(time_ns, $convert(value));
             }
         };
     }
     match value {
-        ULogValue::Int8(x) => push(path, *x as f64),
-        ULogValue::UInt8(x) => push(path, *x as f64),
-        ULogValue::Int16(x) => push(path, *x as f64),
-        ULogValue::UInt16(x) => push(path, *x as f64),
-        ULogValue::Int32(x) => push(path, *x as f64),
-        ULogValue::UInt32(x) => push(path, *x as f64),
-        ULogValue::Int64(x) => push(path, *x as f64),
-        ULogValue::UInt64(x) => push(path, *x as f64),
-        ULogValue::Float(x) => push(path, *x as f64),
-        ULogValue::Double(x) => push(path, *x),
-        ULogValue::Bool(x) => push(path, f64::from(*x)),
+        ULogValue::Int8(x) => output.push(time_ns, *x as f64),
+        ULogValue::UInt8(x) => output.push(time_ns, *x as f64),
+        ULogValue::Int16(x) => output.push(time_ns, *x as f64),
+        ULogValue::UInt16(x) => output.push(time_ns, *x as f64),
+        ULogValue::Int32(x) => output.push(time_ns, *x as f64),
+        ULogValue::UInt32(x) => output.push(time_ns, *x as f64),
+        ULogValue::Int64(x) => output.push(time_ns, *x as f64),
+        ULogValue::UInt64(x) => output.push(time_ns, *x as f64),
+        ULogValue::Float(x) => output.push(time_ns, *x as f64),
+        ULogValue::Double(x) => output.push(time_ns, *x),
+        ULogValue::Bool(x) => output.push(time_ns, f64::from(*x)),
         ULogValue::Int8Array(values) => array!(values, |x| x as f64),
         ULogValue::UInt8Array(values) => array!(values, |x| x as f64),
         ULogValue::Int16Array(values) => array!(values, |x| x as f64),
@@ -148,15 +194,14 @@ fn append_value(
         ULogValue::BoolArray(values) => array!(values, f64::from),
         ULogValue::Message(values) => {
             if let Some(format) = formats.get(&field.field_type) {
-                append_fields(series, &path, values, format, formats, time_ns);
+                append_fields(output, values, format, formats, time_ns);
             }
         }
         ULogValue::MessageArray(messages) => {
             if let Some(format) = formats.get(&field.field_type) {
                 for (index, values) in messages.iter().enumerate() {
                     append_fields(
-                        series,
-                        &format!("{path}[{index}]"),
+                        output.array_element(index),
                         values,
                         format,
                         formats,
@@ -170,22 +215,20 @@ fn append_value(
 }
 
 fn append_fields(
-    series: &mut HashMap<String, Vec<Sample>>,
-    parent: &str,
+    parent: &mut SeriesOutput,
     values: &[ULogValue],
     format: &FormatMessage,
     formats: &HashMap<String, FormatMessage>,
     time_ns: u64,
 ) {
-    for (field, value) in value_fields(format).zip(values) {
-        append_value(
-            series,
-            format!("{parent}.{}", field.field_name),
-            value,
-            field,
-            formats,
-            time_ns,
+    if parent.children.is_empty() {
+        parent.children.extend(
+            value_fields(format)
+                .map(|field| SeriesOutput::new(format!("{}.{}", parent.path, field.field_name))),
         );
+    }
+    for ((field, value), output) in value_fields(format).zip(values).zip(&mut parent.children) {
+        append_value(output, value, field, formats, time_ns);
     }
 }
 

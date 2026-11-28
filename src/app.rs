@@ -74,6 +74,8 @@ pub enum Message {
     SettingsLanguageChanged(Language),
     SettingsPaletteChanged(String),
     SettingsServerAddressChanged(String),
+    SettingsSaveServerAddress,
+    SettingsSaved(Result<(), String>),
     SettingsStrictTableFileBindingChanged(bool),
     SettingsMaxChartPointsChanged(String),
     SettingsOpenConfigRequested,
@@ -179,6 +181,13 @@ pub struct App {
     pub log_info_search: String,
     pub settings: AppConfig,
     pub settings_status: Option<String>,
+    config_read_error: Option<String>,
+    settings_save_in_flight: bool,
+    settings_dirty: bool,
+    profile_save_pending: bool,
+    pub server_address_input: String,
+    _table_lock: Option<fs::File>,
+    pub attachment_error: Option<String>,
     pub max_chart_points_input: String,
     pub active_table: TableId,
     pub table_rows: TableRows,
@@ -282,9 +291,37 @@ impl App {
     }
 
     fn save_settings(&mut self) -> Task<Message> {
+        if let Some(error) = &self.config_read_error {
+            self.settings_status = Some(error.clone());
+            return Task::none();
+        }
+        self.settings_dirty = true;
+        self.start_settings_save()
+    }
+
+    fn start_settings_save(&mut self) -> Task<Message> {
+        if self.settings_save_in_flight || !self.settings_dirty {
+            return Task::none();
+        }
+        self.settings_dirty = false;
+        self.settings_save_in_flight = true;
+        let snapshot = self.settings.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || config::save_config(&snapshot))
+                    .await
+                    .map_err(|error| error.to_string())?
+            },
+            Message::SettingsSaved,
+        )
+    }
+
+    fn settings_saved(&mut self, result: Result<(), String>) -> Task<Message> {
+        self.settings_save_in_flight = false;
         let language = self.settings.language;
         let path = config::config_path();
-        self.settings_status = Some(match config::save_config(&self.settings) {
+        let failed = result.is_err();
+        self.settings_status = Some(match result {
             Ok(()) => localized_format!(
                 language,
                 "Settings saved: {}",
@@ -293,7 +330,30 @@ impl App {
             ),
             Err(error) => error,
         });
-        Task::none()
+        if self.settings_dirty {
+            return self.start_settings_save();
+        }
+        if std::mem::take(&mut self.profile_save_pending) {
+            self.profile_status = Some(if failed {
+                ProfileStatus::SaveFailed
+            } else {
+                ProfileStatus::Saved
+            });
+        }
+        if failed && self.close_after_save.take().is_some() {
+            self.show_welcome = false;
+            self.active_sidebar = SidebarItem::Settings;
+        }
+        self.close_if_saved()
+    }
+
+    fn close_if_saved(&mut self) -> Task<Message> {
+        if self.settings_save_in_flight || self.table_save_in_flight || self.table_dirty {
+            return Task::none();
+        }
+        self.close_after_save
+            .take()
+            .map_or_else(Task::none, window::close)
     }
 
     fn open_config_in_system(path: &PathBuf, language: Language) -> Result<(), String> {
@@ -385,7 +445,7 @@ impl App {
 
     fn open_config_file_task(&mut self) -> Task<Message> {
         let path = config::config_path();
-        if !path.exists() {
+        if !path.exists() && self.config_read_error.is_none() && !self.settings_save_in_flight {
             if let Err(error) = config::save_config(&self.settings) {
                 self.settings_status = Some(error);
                 return Task::none();
@@ -490,7 +550,17 @@ impl App {
                 )
             }
         };
-        let mut app = Self::with_settings(settings, settings_status, Self::load_table_rows());
+        let (lock, tables) = match crate::storage::lock_tables(&Self::table_data_path()) {
+            Ok(lock) => (Some(lock), Self::load_table_rows()),
+            Err(error) => (None, Err(localized_format!(
+                settings.language,
+                "Could not lock the tables. Close the other Rokku instance if it is open: {}",
+                "Не удалось заблокировать таблицы. Закройте другой экземпляр Rokku, если он открыт: {}",
+                error
+            ))),
+        };
+        let mut app = Self::with_settings(settings, settings_status, tables);
+        app._table_lock = lock;
         let task = app.start_table_save();
         (app, task)
     }
@@ -532,8 +602,15 @@ impl App {
             show_log_info: false,
             log_info_entries: Vec::new(),
             log_info_search: String::new(),
+            server_address_input: settings.server_address.clone(),
             settings,
+            config_read_error: settings_status.clone(),
             settings_status,
+            settings_save_in_flight: false,
+            settings_dirty: false,
+            profile_save_pending: false,
+            _table_lock: None,
+            attachment_error: None,
             max_chart_points_input,
             active_table: TableId::Flights,
             table_rows,
@@ -952,9 +1029,14 @@ impl App {
                 state.save_settings()
             }
             Message::SettingsServerAddressChanged(value) => {
-                state.settings.server_address = value;
+                state.server_address_input = value;
+                Task::none()
+            }
+            Message::SettingsSaveServerAddress => {
+                state.settings.server_address = state.server_address_input.trim().to_owned();
                 state.save_settings()
             }
+            Message::SettingsSaved(result) => state.settings_saved(result),
             Message::SettingsStrictTableFileBindingChanged(value) => {
                 state.settings.strict_table_file_binding = value;
                 state.save_settings()
@@ -1061,6 +1143,7 @@ impl App {
                 state.table_changed()
             }
             Message::TableOpenFileManager(table, row_id) => {
+                state.attachment_error = None;
                 state.active_file_manager = Some(TableFileManagerTarget { table, row_id });
                 Task::none()
             }
@@ -1072,6 +1155,28 @@ impl App {
                 App::open_table_files_picker_task(table, row_id, state.settings.language)
             }
             Message::TableFilesSelected(table, row_id, files) => {
+                state.attachment_error = None;
+                if state.settings.strict_table_file_binding {
+                    let conflict = state.table_rows.iter().any(|(&other_table, rows)| {
+                        rows.iter()
+                            .filter(|row| other_table != table || row.id != row_id)
+                            .flat_map(|row| &row.files)
+                            .any(|file| files.contains(&file.local_path))
+                    });
+                    if conflict {
+                        state.attachment_error = Some(
+                            state
+                                .settings
+                                .language
+                                .text(
+                                    "A selected path is already attached to another record.",
+                                    "Один из выбранных путей уже привязан к другой записи.",
+                                )
+                                .to_owned(),
+                        );
+                        return Task::none();
+                    }
+                }
                 let Some(row) = state.table_row_mut(table, row_id) else {
                     return Task::none();
                 };
@@ -1127,10 +1232,7 @@ impl App {
                     Ok(()) if state.table_dirty => state.start_table_save(),
                     Ok(()) => {
                         state.table_save_error = None;
-                        state
-                            .close_after_save
-                            .take()
-                            .map_or_else(Task::none, window::close)
+                        state.close_if_saved()
                     }
                     Err(error) => {
                         state.table_dirty = true;
@@ -1141,17 +1243,19 @@ impl App {
             }
             Message::RetryTableSave => state.start_table_save(),
             Message::WindowCloseRequested(id) => {
-                if state.table_save_in_flight || state.table_dirty {
+                if state.table_save_in_flight || state.table_dirty || state.settings_save_in_flight
+                {
                     state.close_after_save = Some(id);
                     state.start_table_save()
                 } else {
                     window::close(id)
                 }
             }
-            Message::DiscardUnsavedTablesAndClose => state
-                .close_after_save
-                .take()
-                .map_or_else(Task::none, window::close),
+            Message::DiscardUnsavedTablesAndClose => {
+                state.table_dirty = false;
+                state.table_save_error = None;
+                state.close_if_saved()
+            }
             Message::ProfileNameChanged(value) => {
                 state.profile_name = value;
                 Task::none()
@@ -1166,7 +1270,9 @@ impl App {
             }
             Message::ProfileAvatarPick => App::open_avatar_picker_task(state.settings.language),
             Message::ProfileAvatarSelected(path) => {
-                state.profile_avatar_path = path.map(|p| p.to_string_lossy().to_string());
+                if let Some(path) = path {
+                    state.profile_avatar_path = Some(path.to_string_lossy().into_owned());
+                }
                 Task::none()
             }
             Message::ProfileSaveChanges => {
@@ -1178,24 +1284,19 @@ impl App {
                     state.profile_status = Some(ProfileStatus::InvalidEmail);
                     return Task::none();
                 }
-                let mut settings = state.settings.clone();
-                settings.local_profile = Some(LocalProfile {
+                if state.config_read_error.is_some() {
+                    state.profile_status = Some(ProfileStatus::SaveFailed);
+                    return Task::none();
+                }
+                state.settings.local_profile = Some(LocalProfile {
                     name: state.profile_name.trim().to_owned(),
                     email: state.profile_email.trim().to_owned(),
                     bio: state.profile_bio.clone(),
                     avatar_path: state.profile_avatar_path.clone(),
                 });
-                state.profile_status = Some(match config::save_config(&settings) {
-                    Ok(()) => {
-                        state.settings = settings;
-                        ProfileStatus::Saved
-                    }
-                    Err(error) => {
-                        log::warn!("{error}");
-                        ProfileStatus::SaveFailed
-                    }
-                });
-                Task::none()
+                state.profile_status = None;
+                state.profile_save_pending = true;
+                state.save_settings()
             }
             Message::EscapeToWelcome => {
                 state.show_welcome = true;
@@ -1239,6 +1340,75 @@ mod tests {
 
     fn app() -> App {
         App::with_settings(AppConfig::default(), None, Ok((TableRows::new(), false)))
+    }
+
+    #[test]
+    fn configuration_read_error_prevents_a_save() {
+        let mut app = App::with_settings(
+            AppConfig::default(),
+            Some("invalid TOML".into()),
+            Ok((TableRows::new(), false)),
+        );
+        let _ = App::update(&mut app, Message::SettingsPaletteChanged("onedark".into()));
+        assert!(!app.settings_dirty);
+        assert!(!app.settings_save_in_flight);
+        assert_eq!(app.settings_status.as_deref(), Some("invalid TOML"));
+    }
+
+    #[test]
+    fn cancelling_the_avatar_picker_preserves_the_existing_avatar() {
+        let mut app = app();
+        app.profile_avatar_path = Some("avatar.png".into());
+        let _ = App::update(&mut app, Message::ProfileAvatarSelected(None));
+        assert_eq!(app.profile_avatar_path.as_deref(), Some("avatar.png"));
+    }
+
+    #[test]
+    fn strict_binding_blocks_a_path_in_another_record() {
+        let mut app = app();
+        let table = TableId::Flights;
+        let _ = App::update(&mut app, Message::TableAddRow(table));
+        let _ = App::update(&mut app, Message::TableAddRow(table));
+        let first = app.table_rows[&table][0].id;
+        let second = app.table_rows[&table][1].id;
+        let path = PathBuf::from("flight.ulg");
+        let _ = App::update(
+            &mut app,
+            Message::TableFilesSelected(table, first, vec![path.clone()]),
+        );
+        app.settings.strict_table_file_binding = true;
+        let _ = App::update(
+            &mut app,
+            Message::TableFilesSelected(table, second, vec![path.clone()]),
+        );
+        assert!(app.table_rows[&table][1].files.is_empty());
+        assert!(app.attachment_error.is_some());
+        app.settings.strict_table_file_binding = false;
+        let _ = App::update(
+            &mut app,
+            Message::TableFilesSelected(table, second, vec![path]),
+        );
+        assert_eq!(app.table_rows[&table][1].files.len(), 1);
+    }
+
+    #[test]
+    fn server_address_draft_only_queues_a_save_on_submit() {
+        let mut app = app();
+        let initial = app.settings.server_address.clone();
+        let _ = App::update(
+            &mut app,
+            Message::SettingsServerAddressChanged("http://new:8080".into()),
+        );
+        assert_eq!(app.settings.server_address, initial);
+        assert!(!app.settings_save_in_flight);
+        let _ = App::update(&mut app, Message::SettingsSaveServerAddress);
+        assert_eq!(app.settings.server_address, "http://new:8080");
+        assert!(app.settings_save_in_flight);
+        let _ = App::update(&mut app, Message::SettingsPaletteChanged("onedark".into()));
+        assert!(app.settings_dirty);
+        let _ = App::update(&mut app, Message::SettingsSaved(Ok(())));
+        assert!(app.settings_save_in_flight);
+        assert!(!app.settings_dirty);
     }
 
     #[test]

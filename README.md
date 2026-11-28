@@ -13,7 +13,7 @@ A desktop log viewer for ArduPilot and PX4 flight logs. Built with Rust and [ice
 
 ## Requirements
 
-- [Rust](https://rustup.rs/) (1.88+)
+- [Rust](https://rustup.rs/) (1.89+)
 
 ## Build & Run
 

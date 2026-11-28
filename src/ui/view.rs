@@ -946,9 +946,20 @@ pub fn settings_view(app: &App) -> Element<'_, Message> {
         )
         .size(13)
         .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-        text_input("http://127.0.0.1:8080", &app.settings.server_address)
-            .on_input(Message::SettingsServerAddressChanged)
-            .padding(8),
+        row![
+            text_input("http://127.0.0.1:8080", &app.server_address_input)
+                .on_input(Message::SettingsServerAddressChanged)
+                .on_submit(Message::SettingsSaveServerAddress)
+                .padding(8),
+            button(
+                app.settings
+                    .language
+                    .text("Save address", "Сохранить адрес")
+            )
+            .on_press(Message::SettingsSaveServerAddress),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
         Space::with_height(10),
         checkbox(
             app.settings.language.text(
@@ -1252,6 +1263,8 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center),
             table_storage_status(app),
+            text(app.attachment_error.as_deref().unwrap_or_default())
+                .style(|theme| themed_text(theme, TEXT_ERROR)),
             Space::with_height(6),
             row![
                 button(app.settings.language.text("Add files", "Добавить файлы"))
@@ -1451,6 +1464,29 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
             }),
     );
 
+    let options_by_column: Vec<_> = schema
+        .columns
+        .iter()
+        .map(|column| {
+            let options = if !column.options.is_empty() {
+                column
+                    .options
+                    .iter()
+                    .map(|value| TableOption::aircraft_status(value, app.settings.language))
+                    .collect()
+            } else if let Some(reference_table) = column.reference {
+                app.table_reference_options(reference_table)
+            } else {
+                Vec::new()
+            };
+            let indices: std::collections::HashMap<_, _> = options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| (option.value.clone(), index))
+                .collect();
+            (std::sync::Arc::<[TableOption]>::from(options), indices)
+        })
+        .collect();
     let mut table_rows = Column::new().spacing(8);
     if active_rows.is_empty() {
         table_rows = table_rows.push(
@@ -1476,28 +1512,14 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
             .spacing(CELL_SPACING)
             .align_y(Alignment::Center);
 
-            for column in schema.columns {
+            for (column, (options, indices)) in schema.columns.iter().zip(&options_by_column) {
                 let value = row_data.cells.get(column.name).cloned().unwrap_or_default();
                 let cell_control: Element<Message> = match column.column_type {
                     TableColumnType::Select => {
-                        let options = if !column.options.is_empty() {
-                            column
-                                .options
-                                .iter()
-                                .map(|value| {
-                                    TableOption::aircraft_status(value, app.settings.language)
-                                })
-                                .collect::<Vec<_>>()
-                        } else if let Some(reference_table) = column.reference {
-                            app.table_reference_options(reference_table)
-                        } else {
-                            Vec::new()
-                        };
                         let selected = (!value.is_empty()).then(|| {
-                            options
-                                .iter()
-                                .find(|option| option.value == value)
-                                .cloned()
+                            indices
+                                .get(&value)
+                                .map(|&index| options[index].clone())
                                 .unwrap_or_else(|| TableOption {
                                     label: if column.reference.is_some() && value.starts_with("id:")
                                     {
@@ -1511,7 +1533,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                                     value,
                                 })
                         });
-                        pick_list(options, selected, {
+                        pick_list(options.clone(), selected, {
                             let column_name = column.name.to_string();
                             move |selected_value| Message::TableCellChanged {
                                 table: app.active_table,
