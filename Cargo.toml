@@ -2,7 +2,7 @@
 name = "rokku"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 
 [[bin]]
 name = "rokku"
@@ -14,7 +14,7 @@ default = ["desktop"]
 desktop = [
     "dep:env_logger", "dep:getrandom", "dep:iced", "dep:iced_fonts",
     "dep:plotters", "dep:plotters-backend", "dep:plotters-iced",
-    "dep:rfd", "dep:serde", "dep:serde_json", "dep:tokio", "dep:toml",
+    "dep:rfd", "dep:serde_json", "dep:tokio", "dep:toml",
 ]
 
 [dependencies]
@@ -24,10 +24,20 @@ ulog-rs = "0.0.4"
 env_logger = { version = "0.11", optional = true }
 log = "0.4"
 flightlog-core = { version = "0.1.2", default-features = false }
-serde = { version = "1.0", features = ["derive"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml_ng = "0.10"
+mcap = "0.26"
+image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
+mcapdecode-core = "0.11"
+mcapdecode-ros2-common = "0.11"
+mcapdecode-ros2idl = "0.11"
+mcapdecode-ros2msg = "0.11"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+zstd = "0.14"
 serde_json = { version = "1.0", optional = true }
 plotters-iced = { version = "0.11", optional = true }
-iced = { version = "0.13", features = ["canvas", "lazy", "tokio"], optional = true }
+iced = { version = "0.13", features = ["canvas", "image-without-codecs", "lazy", "tokio"], optional = true }
 plotters = { version = "0.3", optional = true }
 plotters-backend = { version = "0.3", optional = true }
 rfd = { version = "0.14", default-features = false, features = ["gtk3"], optional = true }

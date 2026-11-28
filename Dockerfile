@@ -2,7 +2,7 @@
 
 FROM ghcr.io/goreleaser/nfpm:v2.48.0 AS nfpm
 
-FROM rust:1.89.0-bookworm AS build
+FROM rust:1.95.0-bookworm AS build
 ARG TARGETARCH
 WORKDIR /src
 

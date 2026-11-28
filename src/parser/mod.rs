@@ -1,4 +1,5 @@
 mod pipeline;
+mod rosbag;
 mod ulog;
 
-pub use pipeline::parse_log;
+pub use pipeline::{is_supported_log, parse_log};

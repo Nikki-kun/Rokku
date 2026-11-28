@@ -18,6 +18,7 @@ use crate::ui::{
 use rokku::data::LogInfoKind;
 
 mod chart_dashboard;
+mod image_panel;
 mod state_views;
 
 pub use state_views::{graph_builder_empty_view, loading_view, welcome_view};
@@ -295,6 +296,7 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
         .on_press(Message::ToggleLogInfo)
         .style(param_icon_button)
         .padding([4, 8]),
+
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -311,7 +313,8 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
         Space::with_height(16),
     ];
 
-    let params_list: Element<Message> = if app.parameter_groups.is_empty() {
+    let recording = app.image_player.recording.as_deref();
+    let params_list: Element<Message> = if app.parameter_groups.is_empty() && recording.is_none() {
         text(app.settings.language.text(
             "Parameters will appear after loading a log",
             "Параметры появятся после загрузки лога",
@@ -322,7 +325,18 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
     } else {
         let search_lower = app.param_search.to_lowercase();
         let mut list = Column::new().spacing(1).padding(6);
+        if let Some(recording) = recording {
+            for (index, track) in recording.tracks().iter().enumerate() {
+                if !track.topic.to_lowercase().contains(&search_lower) {
+                    continue;
+                }
+                list = list.push(video_topic_button(app, index, &track.topic));
+            }
+        }
         for group in &app.parameter_groups {
+            if app.image_player.track_index(&group.name).is_some() {
+                continue;
+            }
             let matches_search = search_lower.is_empty()
                 || group.name.to_lowercase().contains(&search_lower)
                 || group
@@ -404,7 +418,25 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
     };
 
     let charts_section: Element<Message> = if app.records.is_some() {
-        if app.active_charts.is_empty() {
+        if !app.chart_layout.is_empty() {
+            chart_dashboard::dashboard(app)
+        } else if recording.is_some() {
+            text(app.settings.language.text(
+                "Choose a video topic or add a chart from the list",
+                "Выберите видеотопик или добавьте график из списка",
+            ))
+            .size(14)
+            .style(|theme| themed_text(theme, TEXT_MUTED))
+            .into()
+        } else if app.parameters.is_empty() {
+            text(app.settings.language.text(
+                "This recording has no plottable fields. See Log Info for details.",
+                "В записи нет полей для графиков. Подробности в разделе «Информация о логе».",
+            ))
+            .size(14)
+            .style(|theme| themed_text(theme, TEXT_MUTED))
+            .into()
+        } else {
             text(app.settings.language.text(
                 "Click + next to a parameter on the left to add a chart",
                 "Нажмите + у параметра слева, чтобы добавить график",
@@ -412,13 +444,11 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
             .size(14)
             .style(|theme| themed_text(theme, TEXT_MUTED))
             .into()
-        } else {
-            chart_dashboard::dashboard(app)
         }
     } else {
         text(app.settings.language.text(
-            "Load an ArduPilot (.bin) or PX4 ULog (.ulg) file",
-            "Загрузите ArduPilot (.bin) или PX4 ULog (.ulg) для просмотра",
+            "Open an ArduPilot (.bin), PX4 (.ulg), or ROS 2 bag metadata (.yaml, .yml) file",
+            "Откройте лог ArduPilot (.bin), PX4 (.ulg) или метаданные ROS 2 bag (.yaml, .yml)",
         ))
         .size(16)
         .style(|theme| themed_text(theme, TEXT_MUTED))
@@ -427,12 +457,19 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
 
     let charts_column = Container::new(
         column![
-            text(localized_format!(
-                app.settings.language,
-                "Charts ({})",
-                "Графики ({})",
-                app.active_charts.len()
-            ))
+            text(if recording.is_some() {
+                app.settings
+                    .language
+                    .text("Charts and video", "Графики и видео")
+                    .to_owned()
+            } else {
+                localized_format!(
+                    app.settings.language,
+                    "Charts ({})",
+                    "Графики ({})",
+                    app.active_charts.len()
+                )
+            })
             .size(17)
             .style(|theme| themed_text(theme, ACCENT_COLOR)),
             Space::with_height(12),
@@ -501,7 +538,11 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill)
         .into()
     } else {
-        column![content, data_panel]
+        let mut panels = column![content, data_panel];
+        if let Some(controls) = image_panel::playback_controls(app) {
+            panels = panels.push(controls);
+        }
+        panels
             .spacing(24)
             .padding(16)
             .width(Length::Fill)
@@ -521,6 +562,38 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
     .padding(12)
     .width(Length::Fill)
     .height(Length::Fill)
+    .into()
+}
+
+fn video_topic_button<'a>(app: &'a App, index: usize, topic: &'a str) -> Element<'a, Message> {
+    let open = app.image_player.has_open_track(index);
+    let lang = app.settings.language;
+    tooltip(
+        button(
+            row![
+                text(iced_fonts::nerd::icon_to_string(Nerd::Video))
+                    .font(NERD_FONT)
+                    .size(14),
+                text(topic).size(13).style(|theme| themed_text(theme, ACCENT_COLOR)),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(6),
+        )
+        .on_press_maybe((!open).then_some(Message::AddVideoCard(index)))
+        .style(param_icon_button)
+        .padding([4, 6]),
+        Container::new(
+            text(if open {
+                lang.text("Video is open", "Видео открыто")
+            } else {
+                lang.text("Open video", "Открыть видео")
+            })
+            .size(12),
+        )
+        .padding(6)
+        .style(themed_container),
+        tooltip::Position::Right,
+    )
     .into()
 }
 
@@ -911,12 +984,14 @@ fn table_storage_status(app: &App) -> Element<'_, Message> {
 
 pub fn table_view(app: &App) -> Element<'_, Message> {
     fn file_icon_for(path: &std::path::Path) -> Nerd {
+        if rokku::parser::is_supported_log(path) {
+            return Nerd::ChartLine;
+        }
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_ascii_lowercase());
         match extension.as_deref() {
-            Some("bin") | Some("ulg") => Nerd::ChartLine,
             Some("txt") | Some("md") | Some("json") | Some("toml") | Some("csv") => Nerd::FileCode,
             Some("png") | Some("jpg") | Some("jpeg") | Some("webp") => Nerd::FileImage,
             Some("pdf") => Nerd::FilePdfBox,
@@ -943,13 +1018,6 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
         } else {
             localized_format!(language, "{:.0} B", "{:.0} Б", size)
         }
-    }
-
-    fn is_log_file(path: &std::path::Path) -> bool {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("ulg"))
-            .unwrap_or(false)
     }
 
     if let Some((target, row_index, record)) = app.active_file_manager.and_then(|target| {
@@ -986,7 +1054,7 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                     .unwrap_or(file_path.as_os_str())
                     .to_string_lossy();
                 let icon = file_icon_for(file_path);
-                let show_graph_action = is_log_file(file_path);
+                let show_graph_action = rokku::parser::is_supported_log(file_path);
                 let graph_action: Element<Message> = if show_graph_action {
                     let graph_tooltip = Container::new(
                         text(

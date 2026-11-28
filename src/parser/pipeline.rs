@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use crate::data::{is_timestamp_field, LogInfoEntry, LogInfoKind, ParamGroup, ParsedLog};
 
-use super::ulog;
+use super::{rosbag, ulog};
 use flightlog_core::{Log, ReadOptions};
 
 pub(super) fn finish_parsed_log(
@@ -56,13 +56,25 @@ pub(super) fn finish_parsed_log(
         parameters,
         parameter_groups,
         info_entries,
+        image_recording: None,
     }
+}
+
+pub fn is_supported_log(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        ["bin", "ulg", "yaml", "yml"]
+            .iter()
+            .any(|supported| extension.eq_ignore_ascii_case(supported))
+    })
 }
 
 pub fn parse_log(path: &Path) -> Result<ParsedLog> {
     if let Some(extension) = path.extension() {
         if extension.eq_ignore_ascii_case("ulg") {
             return ulog::parse_ulog_columnar(path);
+        }
+        if extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml") {
+            return rosbag::parse_rosbag(path);
         }
         if !extension.eq_ignore_ascii_case("bin") {
             anyhow::bail!("Unsupported log format: {}", path.display());

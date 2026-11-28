@@ -1,19 +1,27 @@
 # Rokku
 
-A desktop log viewer for ArduPilot and PX4 flight logs. Built with Rust and [iced](https://iced.rs/) for a native, fast UI.
+Rokku is a desktop viewer for ArduPilot, PX4, and ROS 2 logs. Plot telemetry, compare signals with a shared cursor, and view recorded camera frames on the same timeline. Built with Rust and [iced](https://iced.rs/).
 
 ## Features
 
-- **ArduPilot Dataflash** (`.bin`) and **PX4 ULog** (`.ulg`) support
-- Drag & drop or file picker to load logs
-- Parameter browser with search
-- Interactive charts with cursor and tooltip
-- Combined chart view when multiple parameters are selected
-- Clean, minimal Ferra theme
+- Open **ArduPilot Dataflash** (`.bin`), **PX4 ULog** (`.ulg`), and split **ROS 2 bags** stored in MCAP (`.mcap`) or SQLite (`.db3`).
+- Find signals in a searchable parameter list and inspect values across charts with a synchronized cursor.
+- Arrange charts and video cards side by side with drag and drop, then resize them with their dividers.
+- Browse ROS 2 image topics frame by frame or play the recording at its original speed using the shared timeline.
+
+## Screenshots
+
+### ROS 2 bag with synchronized video
+
+![Rokku displaying a ROS 2 signal above the image and modified_image video cards, with playback controls at the bottom](docs/images/ros2-bag-dashboard.png)
+
+### PX4 ULog charts
+
+![Rokku displaying three PX4 telemetry charts with a shared time cursor across different zoom levels](docs/images/px4-ulog-dashboard.png)
 
 ## Requirements
 
-- [Rust](https://rustup.rs/) (1.89+)
+- [Rust](https://rustup.rs/) (1.95+)
 
 ## Build & Run
 
@@ -60,10 +68,15 @@ and running `sha256sum --check <asset-name>.sha256` there. On Windows, use
 
 ## Usage
 
-1. Launch Rokku
-2. Drag a `.bin` or `.ulg` file onto the window, or click to open the file picker
-3. Expand parameter groups in the left panel and click **+** to add a chart
-4. Move the cursor over charts to see values at any time point
-5. Drag a chart by its grip onto another chart to place them side by side. Repeat on either chart to split that space again.
-6. Drag the vertical divider between charts to adjust their widths.
-7. Click the trash icon to remove a chart
+1. Open a `.bin`, `.ulg`, or ROS 2 `metadata.yaml` / `metadata.yml` file from the file picker, or drop it onto the window.
+2. Expand a parameter group and click **+** to plot a signal. For a ROS 2 image topic, click its video icon to open a video card.
+3. Move the cursor over a chart to inspect values and update any open video cards at the same time.
+4. Drag a card by its grip onto another card to place them side by side. Drag the divider to resize them or click the trash icon to close a card.
+
+### ROS 2 bags
+
+Keep all storage files referenced by the bag metadata in place. Rokku reads the listed parts and combines their samples by recording time. The parameter browser exposes numeric and boolean fields from little-endian CDR1 messages, including up to 128 entries per array outside image payloads. Open the log information view for topic counts and decoding errors.
+
+Use the bottom timeline to seek, or press **Play** to advance the shared cursor at recording speed. Each open video card displays the latest frame at or before the cursor. Rokku supports raw `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8` (`8UC1`), and `mono16` images, along with JPEG and PNG `CompressedImage` messages.
+
+Rokku reads embedded `ros2msg` and `ros2idl` definitions. For older recordings without embedded definitions, common ROS 2 types are built in. For other types, source the ROS 2 workspace before starting Rokku, or put the `.msg` files next to the metadata using their package paths, such as `my_package/msg/MyMessage.msg`. Include definitions for any nested custom types.

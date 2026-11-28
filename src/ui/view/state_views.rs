@@ -19,15 +19,15 @@ pub fn welcome_view(app: &App) -> Element<'_, Message> {
             .size(42)
             .style(|theme| themed_text(theme, ACCENT_COLOR)),
         text(app.settings.language.text(
-            "ArduPilot and PX4 Log Viewer",
-            "Просмотрщик логов ArduPilot"
+            "ArduPilot, PX4 and ROS 2 Log Viewer",
+            "Просмотрщик логов ArduPilot, PX4 и ROS 2"
         ))
         .size(16)
         .style(|theme| themed_text(theme, TEXT_MUTED)),
         Space::with_height(8),
         text(app.settings.language.text(
-            "Load a flight log to analyze a flight",
-            "Загрузите Dataflash лог для анализа полёта"
+            "Open a recording to plot its data",
+            "Откройте запись, чтобы построить графики"
         ))
         .size(13)
         .style(|theme| themed_text(theme, TEXT_DIM)),
@@ -71,8 +71,8 @@ pub fn graph_builder_empty_view(app: &App) -> Element<'_, Message> {
                     .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
                 Space::with_height(12),
                 text(app.settings.language.text(
-                    "Drop a .bin or .ulg file here",
-                    "Перетащите .bin или .ulg файл сюда"
+                    "Drop a .bin, .ulg, or ROS 2 bag metadata file (.yaml, .yml) here",
+                    "Перетащите сюда файл .bin, .ulg или метаданные ROS 2 bag (.yaml, .yml)"
                 ))
                 .size(16)
                 .style(|theme| themed_text(theme, TEXT_PRIMARY)),

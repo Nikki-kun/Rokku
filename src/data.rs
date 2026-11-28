@@ -1,4 +1,7 @@
-use std::{collections::HashMap, ops::RangeInclusive};
+use std::{collections::HashMap, ops::RangeInclusive, sync::Arc};
+
+pub(crate) mod images;
+pub use images::{ImageFrame, ImageRecording, ImageTrack};
 
 pub const MAX_CHART_POINTS: usize = 250;
 
@@ -11,6 +14,13 @@ pub struct ParsedLog {
     pub(crate) parameters: Vec<String>,
     pub(crate) parameter_groups: Vec<ParamGroup>,
     pub(crate) info_entries: Vec<LogInfoEntry>,
+    pub(crate) image_recording: Option<Arc<ImageRecording>>,
+}
+
+impl ParsedLog {
+    pub fn images(&self) -> Option<&Arc<ImageRecording>> {
+        self.image_recording.as_ref()
+    }
 }
 
 pub type Sample = (u64, f64);
@@ -248,6 +258,7 @@ mod tests {
             parameters,
             parameter_groups,
             info_entries: Vec::new(),
+            image_recording: None,
         }
     }
 

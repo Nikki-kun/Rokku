@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::{event, keyboard, mouse, window, Subscription, Task};
 
@@ -16,6 +17,9 @@ use crate::ui::{
 };
 use rokku::data::{LogInfoEntry, LogSource, ParamGroup, ParsedLog};
 use rokku::parser::parse_log;
+
+mod image_player;
+use image_player::{ImagePlayer, LoadedFrame};
 
 const SIDEBAR_WIDTH: f32 = 50.0;
 const SIDEBAR_GAP: f32 = 16.0;
@@ -73,6 +77,11 @@ pub enum Message {
     ChartResizeMoved(f32),
     ChartPointerReleased,
     SetCursorTime(f64),
+    AddVideoCard(usize),
+    RemoveVideoCard(usize),
+    ToggleVideoPlayback,
+    VideoTick(Instant),
+    VideoFramesLoaded(u64, Vec<LoadedFrame>),
     WindowResized((iced::window::Id, iced::Size)),
     ParamSearchChanged(String),
     ParamGroupToggled(String),
@@ -186,6 +195,7 @@ pub struct App {
     pub chart_zoom: HashMap<String, (f64, f64)>,
     pub chart_pan_state: Option<(String, Option<f32>)>,
     pub cursor_time: Option<f64>,
+    pub image_player: ImagePlayer,
     pub load_error: Option<String>,
     pub is_loading: bool,
     chart_width: f32,
@@ -490,9 +500,10 @@ impl App {
                 tokio::task::spawn_blocking(move || {
                     rfd::FileDialog::new()
                         .add_filter(
-                            language.text("ArduPilot / PX4 logs", "Логи ArduPilot / PX4"),
-                            &["bin", "ulg"],
+                            language.text("Supported logs", "Поддерживаемые логи"),
+                            &["bin", "ulg", "yaml", "yml"],
                         )
+                        .add_filter("ROS 2 bag", &["yaml", "yml"])
                         .set_title(language.text("Choose a log file", "Выберите файл лога"))
                         .pick_file()
                 })
@@ -612,6 +623,7 @@ impl App {
             chart_zoom: HashMap::new(),
             chart_pan_state: None,
             cursor_time: None,
+            image_player: ImagePlayer::default(),
             load_error: None,
             is_loading: false,
             chart_width: compute_chart_widget_width(1200.0),
@@ -646,7 +658,7 @@ impl App {
         }
     }
 
-    pub fn subscription(_state: &App) -> Subscription<Message> {
+    pub fn subscription(state: &App) -> Subscription<Message> {
         let global_events = event::listen_with(move |event, status, _window| match event {
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::FileDropped(path))
@@ -679,6 +691,11 @@ impl App {
             global_events,
             resize,
             window::close_requests().map(Message::WindowCloseRequested),
+            if state.image_player.is_playing() {
+                iced::time::every(Duration::from_millis(16)).map(Message::VideoTick)
+            } else {
+                Subscription::none()
+            },
         ])
     }
 
@@ -691,6 +708,7 @@ impl App {
                 self.file_path = path.to_string_lossy().to_string();
                 self.parameters = records.parameters().to_vec();
                 self.parameter_groups = records.parameter_groups().to_vec();
+                self.image_player.set_recording(records.images().cloned());
                 self.records = Some(records);
                 self.chart_data.clear();
                 self.log_info_entries = self
@@ -717,6 +735,7 @@ impl App {
 
     fn request_parse(&mut self, path: PathBuf) -> Task<Message> {
         self.cancel_chart_interaction();
+        self.image_player.pause();
         self.show_welcome = false;
         self.active_sidebar = SidebarItem::GraphBuilder;
         self.is_loading = true;
@@ -929,7 +948,11 @@ impl App {
                 Task::none()
             }
             Message::ChartDragStart(param) => {
-                if state.active_charts.contains(&param)
+                if (state.active_charts.contains(&param)
+                    || state
+                        .image_player
+                        .track_index(&param)
+                        .is_some_and(|track| state.image_player.has_open_track(track)))
                     && state.chart_drag.is_none()
                     && state.chart_resize.is_none()
                 {
@@ -994,7 +1017,48 @@ impl App {
             }
             Message::SetCursorTime(t) => {
                 state.cursor_time = Some(t);
-                Task::none()
+                state.image_player.seek(t, Instant::now())
+            }
+            Message::AddVideoCard(track) => {
+                let Some(topic) = state.image_player.track_topic(track).map(str::to_owned) else {
+                    return Task::none();
+                };
+                if !state.image_player.open_track(track) {
+                    return Task::none();
+                }
+                // Image topic names are distinct from the topic.field keys of charts.
+                state.chart_layout.push(ChartLayout::Chart(topic));
+                state.image_player.refresh(state.cursor_time.unwrap_or_default())
+            }
+            Message::RemoveVideoCard(track) => {
+                let Some(topic) = state.image_player.track_topic(track).map(str::to_owned) else {
+                    return Task::none();
+                };
+                if !state.image_player.close_track(track) {
+                    return Task::none();
+                }
+                ChartLayout::remove(&mut state.chart_layout, &topic);
+                state.cancel_chart_interaction();
+                state.refresh_charts()
+            }
+            Message::ToggleVideoPlayback => {
+                let t = state
+                    .image_player
+                    .toggle_playback(state.cursor_time.unwrap_or_default(), Instant::now());
+                state.cursor_time = Some(t);
+                state.image_player.refresh(t)
+            }
+            Message::VideoTick(now) => {
+                let Some(t) = state.image_player.tick(now) else {
+                    return Task::none();
+                };
+                state.cursor_time = Some(t);
+                state.image_player.refresh(t)
+            }
+            Message::VideoFramesLoaded(id, frames) => {
+                state
+                    .image_player
+                    .complete(id, frames, state.cursor_time.unwrap_or_default())
             }
             Message::WindowResized((_, size)) => {
                 let width = compute_chart_widget_width(size.width);
@@ -1112,6 +1176,7 @@ impl App {
             }
             Message::ToggleLogInfo => {
                 state.show_log_info = !state.show_log_info;
+                state.image_player.pause();
                 if !state.show_log_info {
                     state.log_info_search.clear();
                 }
@@ -1123,6 +1188,7 @@ impl App {
             }
             Message::SidebarSelected(item) => {
                 state.cancel_chart_interaction();
+                state.image_player.pause();
                 state.show_welcome = false;
                 state.active_sidebar = item;
                 Task::none()
@@ -1412,6 +1478,7 @@ impl App {
                     return Task::none();
                 }
                 state.show_welcome = true;
+                state.image_player.pause();
                 state.active_file_manager = None;
                 state.load_request_id += 1;
                 state.pending_parse = None;
@@ -1653,6 +1720,74 @@ mod tests {
         assert!(app.chart_query("B").unwrap().limit < original_b.limit);
         assert!(app.chart_query("C").unwrap().limit > original_c.limit);
         assert_eq!(app.cursor_time, Some(20.0));
+    }
+
+
+    #[test]
+    fn video_cards_share_the_chart_layout_and_can_be_reopened() {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = directory.path().join("metadata.yaml");
+        fs::write(
+                &metadata,
+                "rosbag2_bagfile_information:\n  storage_identifier: mcap\n  relative_file_paths: [video.mcap]\n",
+            ).unwrap();
+        let file = fs::File::create(directory.path().join("video.mcap")).unwrap();
+        let mut writer = mcap::Writer::new(file).unwrap();
+        let schema = writer
+            .add_schema(
+                "sensor_msgs/msg/CompressedImage",
+                "ros2msg",
+                b"uint8[] data\n",
+            )
+            .unwrap();
+        let channel_id = writer
+            .add_channel(schema, "/camera", "cdr", &Default::default())
+            .unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, image::ImageOutputFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let mut message = vec![0, 1, 0, 0];
+        message.extend((png.len() as u32).to_le_bytes());
+        message.extend(png);
+        writer
+            .write_to_known_channel(
+                &mcap::records::MessageHeader {
+                    channel_id,
+                    sequence: 0,
+                    log_time: 10,
+                    publish_time: 10,
+                },
+                &message,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let mut app = app();
+        let log = Arc::new(parse_log(&metadata).unwrap());
+        app.apply_parse_result(metadata, Ok(log));
+        assert!(app.chart_layout.is_empty());
+        let _ = App::update(&mut app, Message::AddChart("A.value".to_owned()));
+        let _ = App::update(&mut app, Message::AddVideoCard(0));
+        let _ = App::update(&mut app, Message::AddVideoCard(0));
+        assert_eq!(app.chart_layout.len(), 2);
+        assert!(app.image_player.has_open_track(0));
+
+        let _ = App::update(&mut app, Message::ChartDragStart("/camera".to_owned()));
+        let _ = App::update(&mut app, Message::ChartDroppedOn("A.value".to_owned()));
+        assert!(matches!(
+            app.chart_layout.as_slice(),
+            [ChartLayout::Split { .. }]
+        ));
+
+        let _ = App::update(&mut app, Message::RemoveVideoCard(0));
+        assert_eq!(app.chart_layout, [ChartLayout::Chart("A.value".to_owned())]);
+        assert!(!app.image_player.has_open_track(0));
+        let _ = App::update(&mut app, Message::AddVideoCard(0));
+        assert_eq!(app.chart_layout.len(), 2);
+        assert!(app.image_player.has_open_track(0));
     }
 
     #[test]

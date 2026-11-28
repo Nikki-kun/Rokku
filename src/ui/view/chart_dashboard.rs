@@ -7,6 +7,8 @@ use iced::{
     Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme,
 };
 use iced_fonts::{nerd::Nerd, NERD_FONT};
+
+use super::image_panel;
 use plotters_iced::ChartWidget;
 
 use crate::app::{App, ChartQuery, Message, CHARTS_SCROLL_RIGHT_PADDING};
@@ -70,7 +72,7 @@ fn layout_node<'a>(
     path: &SplitPath,
 ) -> Element<'a, Message> {
     match node {
-        ChartLayout::Chart(field) => chart_card(app, field, values),
+        ChartLayout::Chart(field) => dashboard_card(app, field, values),
         ChartLayout::Split { left, right, ratio } => {
             let bounds = SplitBounds::new(width, left, right);
             let resize = app
@@ -207,7 +209,7 @@ impl canvas::Program<Message> for Divider {
     }
 }
 
-fn chart_card<'a>(
+fn dashboard_card<'a>(
     app: &'a App,
     field: &'a str,
     values: &[(&'a str, Option<f64>)],
@@ -217,6 +219,10 @@ fn chart_card<'a>(
     let is_source = app.chart_drag.as_deref() == Some(field);
     let is_target = app.chart_drop_target.as_deref() == Some(field);
     let index = app.active_charts.iter().position(|param| param == field);
+    let track = app.image_player.track_index(field);
+    let remove = track
+        .map(Message::RemoveVideoCard)
+        .or_else(|| index.map(Message::RemoveChart));
 
     let handle = mouse_area(
         Container::new(
@@ -238,8 +244,8 @@ fn chart_card<'a>(
                 .on_press(Message::ChartDragStart(field.to_owned())),
             Container::new(
                 text(app.settings.language.text(
-                    "Drag onto another chart to place them side by side",
-                    "Перетащите на другой график, чтобы поставить их рядом",
+                    "Drag onto another card to place them side by side",
+                    "Перетащите на другую карточку, чтобы поставить их рядом",
                 ))
                 .size(12),
             )
@@ -257,11 +263,7 @@ fn chart_card<'a>(
                 .font(NERD_FONT)
                 .size(14)
         )
-        .on_press_maybe(
-            index
-                .filter(|_| !chart_interaction_locked)
-                .map(Message::RemoveChart)
-        )
+        .on_press_maybe(remove.filter(|_| !chart_interaction_locked))
         .style(chart_remove_button)
         .padding([6, 8]),
     ]
@@ -269,7 +271,9 @@ fn chart_card<'a>(
     .align_y(Alignment::Center);
 
     let mut content = column![title].spacing(12);
-    if let Some(query) = app.chart_query(field) {
+    if let Some(track) = track {
+        content = content.push(image_panel::frame(app, track, PLOT_HEIGHT));
+    } else if let Some(query) = app.chart_query(field) {
         let (points, error) = app.chart_display(field, query);
         let cursor = app.cursor_time.unwrap_or(0.0);
         let values = values.to_vec();
