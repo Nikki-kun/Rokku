@@ -29,6 +29,10 @@ pub type Sample = (u64, f64);
 /// relative to its origin, and may include an adjacent sample on either side for plotting.
 pub trait LogSource: Send + Sync {
     fn origin_ns(&self) -> Option<u64>;
+    /// Recording duration on the same time axis used by series queries.
+    fn duration_ns(&self) -> Option<u64> {
+        None
+    }
     fn parameters(&self) -> &[String];
     fn parameter_groups(&self) -> &[ParamGroup];
     fn info_entries(&self) -> &[LogInfoEntry];
@@ -47,6 +51,10 @@ pub trait LogSource: Send + Sync {
 impl LogSource for ParsedLog {
     fn origin_ns(&self) -> Option<u64> {
         self.source_time_range.map(|(start, _)| start)
+    }
+
+    fn duration_ns(&self) -> Option<u64> {
+        self.source_time_range.map(|(start, end)| end - start)
     }
 
     fn parameters(&self) -> &[String] {

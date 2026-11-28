@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
 
 use iced::widget::image::Handle;
 use iced::Task;
@@ -20,7 +19,6 @@ pub struct ImagePlayer {
     pub recording: Option<Arc<ImageRecording>>,
     open_tracks: HashSet<usize>,
     displayed: Vec<Option<LoadedFrame>>,
-    playing_from: Option<(Instant, f64)>,
     pending: Option<u64>,
     request_id: u64,
 }
@@ -31,7 +29,6 @@ impl ImagePlayer {
         self.displayed = vec![None; recording.as_ref().map_or(0, |r| r.tracks().len())];
         self.recording = recording;
         self.pending = None;
-        self.pause();
     }
 
     pub fn track_index(&self, topic: &str) -> Option<usize> {
@@ -68,57 +65,6 @@ impl ImagePlayer {
         }
         self.displayed[index] = None;
         true
-    }
-
-    pub fn duration_ms(&self) -> f64 {
-        self.recording
-            .as_ref()
-            .map_or(0.0, |r| r.duration_ns() as f64 / 1_000_000.0)
-    }
-
-    pub fn is_playing(&self) -> bool {
-        self.playing_from.is_some()
-    }
-
-    pub fn pause(&mut self) {
-        self.playing_from = None;
-    }
-
-    pub fn toggle_playback(&mut self, cursor_ms: f64, now: Instant) -> f64 {
-        if self.is_playing() {
-            self.pause();
-            return cursor_ms;
-        }
-        let duration = self.duration_ms();
-        let start = if cursor_ms >= duration {
-            0.0
-        } else {
-            cursor_ms.max(0.0)
-        };
-        if duration > 0.0 {
-            self.playing_from = Some((now, start));
-        }
-        start
-    }
-
-    pub fn seek(&mut self, cursor_ms: f64, now: Instant) -> Task<Message> {
-        if self.is_playing() {
-            self.playing_from = Some((now, cursor_ms));
-        }
-        self.refresh(cursor_ms)
-    }
-
-    pub fn tick(&mut self, now: Instant) -> Option<f64> {
-        let (start, start_ms) = self.playing_from?;
-        if now < start {
-            return None;
-        }
-        let time_ms = start_ms + now.duration_since(start).as_secs_f64() * 1000.0;
-        let duration = self.duration_ms();
-        if time_ms >= duration {
-            self.pause();
-        }
-        Some(time_ms.min(duration))
     }
 
     pub fn frame_for_cursor(&self, track: usize, cursor_ms: f64) -> Option<usize> {

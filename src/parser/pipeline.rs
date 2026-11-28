@@ -230,6 +230,9 @@ mod tests {
         let parsed = parse_log(&path).unwrap();
         let _ = std::fs::remove_file(&path);
 
+        // Format records appear at zero on the DataFlash chart timeline.
+        assert_eq!(crate::data::LogSource::origin_ns(&parsed), Some(0));
+        assert_eq!(crate::data::LogSource::duration_ns(&parsed), Some(2_000_000_000));
         let lat = &parsed.series["GPS.Lat"];
         assert_eq!(lat.len(), 2);
         assert!((lat[0].1 - 40.712776).abs() < 1e-9);

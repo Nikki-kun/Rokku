@@ -20,6 +20,7 @@ use rokku::data::LogInfoKind;
 mod chart_dashboard;
 mod image_panel;
 mod state_views;
+mod timeline;
 
 pub use state_views::{graph_builder_empty_view, loading_view, welcome_view};
 
@@ -539,7 +540,7 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
         .into()
     } else {
         let mut panels = column![content, data_panel];
-        if let Some(controls) = image_panel::playback_controls(app) {
+        if let Some(controls) = timeline::view(app) {
             panels = panels.push(controls);
         }
         panels

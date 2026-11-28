@@ -356,6 +356,7 @@ fn seeks_raw_frames_across_sqlite_parts_without_plotting_pixels() {
     let stream = &images.tracks()[0];
     assert_eq!(stream.topic, "/camera");
     assert_eq!(images.duration_ns(), 30);
+    assert_eq!(log.duration_ns(), Some(30));
     assert_eq!(stream.frame_at(9), None);
     assert_eq!(stream.frame_at(10), Some(0));
     assert_eq!(stream.frame_at(29), Some(0));

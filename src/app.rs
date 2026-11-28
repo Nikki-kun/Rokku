@@ -19,7 +19,9 @@ use rokku::data::{LogInfoEntry, LogSource, ParamGroup, ParsedLog};
 use rokku::parser::parse_log;
 
 mod image_player;
+mod playback;
 use image_player::{ImagePlayer, LoadedFrame};
+use playback::Playback;
 
 const SIDEBAR_WIDTH: f32 = 50.0;
 const SIDEBAR_GAP: f32 = 16.0;
@@ -79,8 +81,8 @@ pub enum Message {
     SetCursorTime(f64),
     AddVideoCard(usize),
     RemoveVideoCard(usize),
-    ToggleVideoPlayback,
-    VideoTick(Instant),
+    TogglePlayback,
+    PlaybackTick(Instant),
     VideoFramesLoaded(u64, Vec<LoadedFrame>),
     WindowResized((iced::window::Id, iced::Size)),
     ParamSearchChanged(String),
@@ -196,6 +198,7 @@ pub struct App {
     pub chart_pan_state: Option<(String, Option<f32>)>,
     pub cursor_time: Option<f64>,
     pub image_player: ImagePlayer,
+    pub playback: Playback,
     pub load_error: Option<String>,
     pub is_loading: bool,
     chart_width: f32,
@@ -624,6 +627,7 @@ impl App {
             chart_pan_state: None,
             cursor_time: None,
             image_player: ImagePlayer::default(),
+            playback: Playback::default(),
             load_error: None,
             is_loading: false,
             chart_width: compute_chart_widget_width(1200.0),
@@ -691,8 +695,8 @@ impl App {
             global_events,
             resize,
             window::close_requests().map(Message::WindowCloseRequested),
-            if state.image_player.is_playing() {
-                iced::time::every(Duration::from_millis(16)).map(Message::VideoTick)
+            if state.playback.is_playing() {
+                iced::time::every(Duration::from_millis(16)).map(Message::PlaybackTick)
             } else {
                 Subscription::none()
             },
@@ -709,6 +713,7 @@ impl App {
                 self.parameters = records.parameters().to_vec();
                 self.parameter_groups = records.parameter_groups().to_vec();
                 self.image_player.set_recording(records.images().cloned());
+                self.playback.pause();
                 self.records = Some(records);
                 self.chart_data.clear();
                 self.log_info_entries = self
@@ -735,7 +740,7 @@ impl App {
 
     fn request_parse(&mut self, path: PathBuf) -> Task<Message> {
         self.cancel_chart_interaction();
-        self.image_player.pause();
+        self.playback.pause();
         self.show_welcome = false;
         self.active_sidebar = SidebarItem::GraphBuilder;
         self.is_loading = true;
@@ -773,6 +778,10 @@ impl App {
             },
             move |(path, result)| Message::ParseComplete(id, path, result),
         )
+    }
+
+    pub fn playback_duration_ms(&self) -> Option<f64> {
+        Some(self.records.as_deref()?.duration_ns()? as f64 / 1_000_000.0)
     }
 
     fn chart_time_range(source: &dyn LogSource, field: &str) -> Option<(f64, f64)> {
@@ -1017,7 +1026,8 @@ impl App {
             }
             Message::SetCursorTime(t) => {
                 state.cursor_time = Some(t);
-                state.image_player.seek(t, Instant::now())
+                state.playback.seek(t, Instant::now());
+                state.image_player.refresh(t)
             }
             Message::AddVideoCard(track) => {
                 let Some(topic) = state.image_player.track_topic(track).map(str::to_owned) else {
@@ -1041,15 +1051,19 @@ impl App {
                 state.cancel_chart_interaction();
                 state.refresh_charts()
             }
-            Message::ToggleVideoPlayback => {
-                let t = state
-                    .image_player
-                    .toggle_playback(state.cursor_time.unwrap_or_default(), Instant::now());
+            Message::TogglePlayback => {
+                let duration = state.playback_duration_ms().unwrap_or_default();
+                let t = state.playback.toggle(
+                    state.cursor_time.unwrap_or_default(),
+                    duration,
+                    Instant::now(),
+                );
                 state.cursor_time = Some(t);
                 state.image_player.refresh(t)
             }
-            Message::VideoTick(now) => {
-                let Some(t) = state.image_player.tick(now) else {
+            Message::PlaybackTick(now) => {
+                let duration = state.playback_duration_ms().unwrap_or_default();
+                let Some(t) = state.playback.tick(duration, now) else {
                     return Task::none();
                 };
                 state.cursor_time = Some(t);
@@ -1176,7 +1190,7 @@ impl App {
             }
             Message::ToggleLogInfo => {
                 state.show_log_info = !state.show_log_info;
-                state.image_player.pause();
+                state.playback.pause();
                 if !state.show_log_info {
                     state.log_info_search.clear();
                 }
@@ -1188,7 +1202,7 @@ impl App {
             }
             Message::SidebarSelected(item) => {
                 state.cancel_chart_interaction();
-                state.image_player.pause();
+                state.playback.pause();
                 state.show_welcome = false;
                 state.active_sidebar = item;
                 Task::none()
@@ -1478,7 +1492,7 @@ impl App {
                     return Task::none();
                 }
                 state.show_welcome = true;
-                state.image_player.pause();
+                state.playback.pause();
                 state.active_file_manager = None;
                 state.load_request_id += 1;
                 state.pending_parse = None;

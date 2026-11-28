@@ -299,6 +299,7 @@ mod tests {
         }
         let log = parse_ulog(bytes.as_slice()).unwrap();
         assert_eq!(log.origin_ns(), Some(100_000));
+        assert_eq!(log.duration_ns(), Some(100_000));
         assert_eq!(
             log.query_series("imu.axes[0]", 0..=u64::MAX, 10).unwrap(),
             [(0, 10.0)]
