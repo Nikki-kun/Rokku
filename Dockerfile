@@ -10,7 +10,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libgtk-3-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
 RUN --mount=type=cache,id=rokku-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=rokku-cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
@@ -29,6 +29,7 @@ RUN apt-get update \
 COPY --from=nfpm /usr/bin/nfpm /usr/local/bin/nfpm
 WORKDIR /opt/rokku
 COPY packaging/nfpm.yaml packaging/package-linux.sh packaging/rokku.desktop ./
+COPY src/assets/rokku.png ./
 RUN sh ./package-linux.sh "$TARGETARCH" "$PACKAGE_RELEASE"
 
 FROM scratch AS deb

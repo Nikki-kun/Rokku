@@ -23,3 +23,7 @@ contents:
     dst: /usr/share/applications/rokku.desktop
     file_info:
       mode: 0644
+  - src: ./rokku.png
+    dst: /usr/share/icons/hicolor/256x256/apps/rokku.png
+    file_info:
+      mode: 0644

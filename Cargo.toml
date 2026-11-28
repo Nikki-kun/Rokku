@@ -1,6 +1,6 @@
 [package]
 name = "rokku"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 
@@ -44,3 +44,6 @@ rfd = { version = "0.14", default-features = false, features = ["gtk3"], optiona
 tokio = { version = "1", features = ["rt-multi-thread", "sync"], optional = true }
 iced_fonts = { version = "0.2", features = ["nerd"], optional = true }
 toml = { version = "0.9", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1.34", default-features = false }

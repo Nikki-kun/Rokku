@@ -1,3 +1,5 @@
+<img src="src/assets/rokku.png" alt="Rokku app icon" width="96" height="96">
+
 # Rokku
 
 Rokku is a desktop viewer for ArduPilot, PX4, and ROS 2 logs. Plot telemetry, compare signals with a shared cursor, and view recorded camera frames on the same timeline. Built with Rust and [iced](https://iced.rs/).

@@ -3,5 +3,6 @@ Type=Application
 Name=Rokku
 Comment=View ArduPilot and PX4 flight logs
 Exec=rokku
+Icon=rokku
 Terminal=false
 Categories=Utility;
