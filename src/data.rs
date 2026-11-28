@@ -45,29 +45,9 @@ impl ParsedLog {
         )
     }
 
-    pub fn value_at_time(&self, param: &str, t: f64) -> Option<f64> {
-        let data = self.series.get(param)?;
-        if data.is_empty() {
-            return None;
-        }
-        let t_ns = (t * 1_000_000.0) as u64;
-        let idx = data.partition_point(|(ns, _)| *ns < t_ns);
-        if idx == 0 {
-            return Some(data[0].1);
-        }
-        if idx >= data.len() {
-            return Some(data[data.len() - 1].1);
-        }
-        let (t1, v1) = data[idx - 1];
-        let (t2, v2) = data[idx];
-        let t1_f = t1 as f64 / 1_000_000.0;
-        let t2_f = t2 as f64 / 1_000_000.0;
-        let frac = if (t2_f - t1_f).abs() < 1e-9 {
-            1.0
-        } else {
-            (t - t1_f) / (t2_f - t1_f)
-        };
-        Some(v1 + (v2 - v1) * frac)
+    pub fn chart_time_range(&self, param: &str) -> Option<(f64, f64)> {
+        let &(last_ns, _) = self.series.get(param)?.last()?;
+        Some((0.0, (last_ns as f64 / 1_000_000.0).max(0.001)))
     }
 
     pub fn validate_param_series(&self, param: &str) -> Option<Vec<(f64, f64)>> {
@@ -93,18 +73,18 @@ pub fn filter_series_to_range(
     data: &[(f64, f64)],
     range_start: f64,
     range_end: f64,
-) -> Vec<(f64, f64)> {
-    if data.is_empty() {
-        return vec![];
+) -> &[(f64, f64)] {
+    if data.is_empty() || range_start > data[data.len() - 1].0 || range_end < data[0].0 {
+        return &[];
     }
     let start_idx = data.partition_point(|(t, _)| *t < range_start);
     let end_idx = data.partition_point(|(t, _)| *t <= range_end);
     let start_idx = start_idx.saturating_sub(1);
     let end_idx = end_idx.min(data.len().saturating_sub(1));
     if start_idx > end_idx {
-        return vec![];
+        return &[];
     }
-    data[start_idx..=end_idx].to_vec()
+    &data[start_idx..=end_idx]
 }
 
 pub fn downsample_series(data: &[(f64, f64)], max_points: usize) -> Vec<(f64, f64)> {
@@ -179,20 +159,6 @@ pub struct LogInfoEntry {
     pub kind: LogInfoKind,
     pub name: String,
     pub value: String,
-}
-
-pub fn pad_series_from_zero(series: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    if let Some(&(first_ts, _)) = series.first() {
-        if first_ts > 0.0 {
-            let mut padded = vec![(0.0, 0.0)];
-            padded.extend(series);
-            padded
-        } else {
-            series.to_vec()
-        }
-    } else {
-        series.to_vec()
-    }
 }
 
 #[cfg(test)]
@@ -362,17 +328,11 @@ mod tests {
     }
 
     #[test]
-    fn test_pad_series_from_zero() {
+    fn test_filter_leaves_empty_ranges_blank_and_keeps_segment_neighbors() {
         let series = vec![(12_000.0, 1.0), (13_000.0, 2.0)];
-        let padded = pad_series_from_zero(&series);
-        assert_eq!(padded.len(), 3);
-        assert_eq!(padded[0], (0.0, 0.0));
-        assert_eq!(padded[1], (12_000.0, 1.0));
-        assert_eq!(padded[2], (13_000.0, 2.0));
-
-        let series_from_zero = vec![(0.0, 5.0), (1.0, 6.0)];
-        let not_padded = pad_series_from_zero(&series_from_zero);
-        assert_eq!(not_padded.len(), 2);
+        assert!(filter_series_to_range(&series, 0.0, 11_000.0).is_empty());
+        assert!(filter_series_to_range(&series, 14_000.0, 15_000.0).is_empty());
+        assert_eq!(filter_series_to_range(&series, 12_200.0, 12_800.0), series);
     }
 
     #[test]
@@ -393,11 +353,9 @@ mod tests {
     }
 
     #[test]
-    fn test_value_at_time_interpolation() {
+    fn test_chart_time_range_starts_at_zero() {
         let log = make_parsed_log([("A.v", vec![(1_000_000, 10.0), (3_000_000, 30.0)])]);
-        assert_eq!(log.value_at_time("A.v", 0.5), Some(10.0));
-        assert_eq!(log.value_at_time("A.v", 2.0), Some(20.0));
-        assert_eq!(log.value_at_time("A.v", 4.0), Some(30.0));
+        assert_eq!(log.chart_time_range("A.v"), Some((0.0, 3.0)));
     }
 
     #[test]

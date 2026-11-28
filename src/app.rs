@@ -772,15 +772,9 @@ impl App {
                 let Some(ref records) = state.records else {
                     return Task::none();
                 };
-                let Some(data) = records.get_series(&param) else {
+                let Some((data_min, data_max)) = records.chart_time_range(&param) else {
                     return Task::none();
                 };
-                let (data_min, data_max) = data
-                    .iter()
-                    .map(|(t, _)| *t)
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), t| {
-                        (a.min(t), b.max(t))
-                    });
                 let full_range = (data_max - data_min).max(0.001);
                 let pivot = state
                     .cursor_time
@@ -832,15 +826,9 @@ impl App {
                     let Some(ref records) = state.records else {
                         return Task::none();
                     };
-                    let Some(data) = records.get_series(&param) else {
+                    let Some((data_min, data_max)) = records.chart_time_range(&param) else {
                         return Task::none();
                     };
-                    let (data_min, data_max) = data
-                        .iter()
-                        .map(|(t, _)| *t)
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), t| {
-                            (a.min(t), b.max(t))
-                        });
                     let Some((v_start, v_end)) = state.chart_zoom.get(&param).copied() else {
                         return Task::none();
                     };

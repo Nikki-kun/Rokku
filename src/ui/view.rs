@@ -1,8 +1,8 @@
 use crate::language::{localized_format, Language};
 use iced::{
     widget::{
-        button, checkbox, column, mouse_area, pick_list, row, scrollable, text, text_input,
-        tooltip, Column, Container, Scrollable, Space,
+        button, checkbox, column, mouse_area, pick_list, responsive, row, scrollable, text,
+        text_input, tooltip, Column, Container, Scrollable, Space,
     },
     Alignment, Element, Length, Point,
 };
@@ -11,7 +11,7 @@ use plotters_iced::ChartWidget;
 
 use crate::app::{table_schema, App, Message, SidebarItem, TableColumnType, TableId};
 use crate::chart::{LogChart, CHART_PLOT_LEFT, CHART_PLOT_RIGHT};
-use crate::data::{pad_series_from_zero, LogInfoKind};
+use crate::data::LogInfoKind;
 use crate::table::TableOption;
 use crate::ui::{
     chart_card_container, chart_remove_button, nav_icon_button, param_add_button,
@@ -72,30 +72,18 @@ pub(super) fn persistent_sidebar(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-pub fn cursor_tooltip_content(app: &App) -> Element<'_, Message> {
-    let Some(ref records) = app.records else {
-        return text("").into();
-    };
-    let (min_ts, max_ts) = records.time_range();
-    let max_ts = max_ts.max(min_ts + 1.0);
-    let cursor = app.cursor_time.unwrap_or(min_ts).clamp(min_ts, max_ts);
-
-    if app.active_charts.is_empty() {
-        return text(app.settings.language.text("Add charts", "Добавьте графики"))
-            .size(11)
-            .style(|theme| themed_text(theme, TEXT_DIM))
-            .into();
-    }
-
+fn cursor_tooltip_content<'a>(
+    cursor: f64,
+    values: &[(&'a str, Option<f64>)],
+) -> Element<'a, Message> {
     let mut rows = Column::new().spacing(3);
-    for param in &app.active_charts {
-        let val_str = records
-            .value_at_time(param, cursor)
+    for &(param, value) in values {
+        let val_str = value
             .map(|v| format!("{:.4}", v))
             .unwrap_or_else(|| "—".to_string());
         rows = rows.push(
             row![
-                text(param.as_str())
+                text(param)
                     .size(11)
                     .style(|theme| themed_text(theme, TEXT_PRIMARY)),
                 Space::with_width(12),
@@ -465,96 +453,105 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
             .style(|theme| themed_text(theme, TEXT_MUTED))
             .into()
         } else {
-            let (min_ts, max_ts) = records.time_range();
-            let max_ts = max_ts.max(min_ts + 1.0);
-            let mut charts_col = Column::new().spacing(16);
-            for (idx, param) in app.active_charts.iter().enumerate() {
-                if let Some(data) = records.get_series(param) {
-                    let chart_data = pad_series_from_zero(&data);
-                    let chart_min_ts = chart_data.first().map(|(t, _)| *t).unwrap_or(min_ts);
-                    let chart_max_ts = chart_data.last().map(|(t, _)| *t).unwrap_or(max_ts);
-                    let _chart_time_range = (chart_max_ts - chart_min_ts).max(0.001);
-                    let zoom_range = app.chart_zoom.get(param).copied();
+            let charts: Vec<_> = app
+                .active_charts
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, param)| {
+                    let data = records.get_series(param)?;
+                    let range = app
+                        .chart_zoom
+                        .get(param)
+                        .copied()
+                        .or_else(|| records.chart_time_range(param))?;
                     let chart = LogChart::with_cursor(
-                        String::new(),
-                        chart_data,
+                        &data,
                         idx,
                         app.cursor_time,
-                        zoom_range,
+                        range,
                         app.settings.max_chart_points,
                     );
-                    let param_clone = param.clone();
-                    let param_for_scroll = param.clone();
-                    let i = idx;
-                    let chart_widget_width = if let Some((_, w)) = app.chart_bounds {
-                        w.max(1.0)
+                    Some((idx, param, range, chart))
+                })
+                .collect();
+            let cursor = app.cursor_time.unwrap_or(0.0);
+            let values: Vec<_> = charts
+                .iter()
+                .map(|(_, param, _, chart)| (param.as_str(), chart.value_at_time(cursor)))
+                .collect();
+            let mut charts_col = Column::new().spacing(16);
+            for (idx, param, (zoom_start, zoom_end), chart) in charts {
+                let param_clone = param.clone();
+                let param_for_scroll = param.clone();
+                let chart_widget_width = if let Some((_, w)) = app.chart_bounds {
+                    w.max(1.0)
+                } else {
+                    (app.chart_width - 546.0).max(100.0)
+                };
+                let plot_width = (chart_widget_width - CHART_PLOT_LEFT - CHART_PLOT_RIGHT).max(1.0);
+                let zoomed_time_range = zoom_end - zoom_start;
+                let chart_with_cursor = mouse_area(
+                    ChartWidget::new(chart)
+                        .width(Length::Fixed(chart_widget_width))
+                        .height(Length::Fixed(300.0)),
+                )
+                .on_press(Message::ChartPanStart(param_clone.clone()))
+                .on_release(Message::ChartPanEnd)
+                .on_move(move |p: Point| {
+                    let is_panning = matches!(
+                        app.chart_pan_state,
+                        Some((ref pan_param, _)) if pan_param == &param_clone
+                    );
+                    if is_panning {
+                        let delta_time = match app.chart_pan_state {
+                            Some((_, Some(last_x))) => {
+                                let delta_x = p.x - last_x;
+                                (delta_x as f64 / plot_width as f64) * zoomed_time_range
+                            }
+                            _ => 0.0,
+                        };
+                        Message::ChartPanMove(param_clone.clone(), delta_time, p.x)
                     } else {
-                        (app.chart_width - 546.0).max(100.0)
-                    };
-                    let plot_width =
-                        (chart_widget_width - CHART_PLOT_LEFT - CHART_PLOT_RIGHT).max(1.0);
-                    let (zoom_start, zoom_end) = zoom_range.unwrap_or((chart_min_ts, chart_max_ts));
-                    let zoomed_time_range = (zoom_end - zoom_start).max(0.001);
-                    let chart_with_cursor = mouse_area(
-                        ChartWidget::new(chart)
-                            .width(Length::Fixed(chart_widget_width))
-                            .height(Length::Fixed(300.0)),
-                    )
-                    .on_press(Message::ChartPanStart(param_clone.clone()))
-                    .on_release(Message::ChartPanEnd)
-                    .on_move(move |p: Point| {
-                        let is_panning = matches!(
-                            app.chart_pan_state,
-                            Some((ref pan_param, _)) if pan_param == &param_clone
-                        );
-                        if is_panning {
-                            let delta_time = match app.chart_pan_state {
-                                Some((_, Some(last_x))) => {
-                                    let delta_x = p.x - last_x;
-                                    (delta_x as f64 / plot_width as f64) * zoomed_time_range
-                                }
-                                _ => 0.0,
-                            };
-                            Message::ChartPanMove(param_clone.clone(), delta_time, p.x)
-                        } else {
-                            let pos_in_plot = (p.x - CHART_PLOT_LEFT).max(0.0);
-                            let frac = (pos_in_plot / plot_width).min(1.0) as f64;
-                            Message::SetCursorTime(zoom_start + frac * zoomed_time_range)
-                        }
-                    })
-                    .on_scroll(move |delta| Message::ChartZoom(param_for_scroll.clone(), delta));
-                    let chart_with_tooltip = tooltip(
-                        chart_with_cursor,
-                        cursor_tooltip_content(app),
-                        iced::widget::tooltip::Position::FollowCursor,
-                    )
-                    .gap(8)
-                    .padding(6)
-                    .snap_within_viewport(true);
-                    charts_col = charts_col.push(
-                        Container::new(
-                            column![
-                                row![
-                                    Space::with_width(Length::Fill),
-                                    button(
-                                        text(iced_fonts::nerd::icon_to_string(Nerd::TrashCan))
-                                            .font(NERD_FONT)
-                                            .size(14),
-                                    )
-                                    .on_press(Message::RemoveChart(i))
-                                    .style(chart_remove_button)
-                                    .padding([6, 8]),
-                                ]
-                                .spacing(12)
-                                .align_y(Alignment::Center),
-                                chart_with_tooltip,
+                        let pos_in_plot = (p.x - CHART_PLOT_LEFT).max(0.0);
+                        let frac = (pos_in_plot / plot_width).min(1.0) as f64;
+                        Message::SetCursorTime(zoom_start + frac * zoomed_time_range)
+                    }
+                })
+                .on_scroll(move |delta| Message::ChartZoom(param_for_scroll.clone(), delta));
+                let chart_with_tooltip = tooltip(
+                    chart_with_cursor,
+                    cursor_tooltip_content(cursor, &values),
+                    iced::widget::tooltip::Position::FollowCursor,
+                )
+                .gap(8)
+                .padding(6)
+                .snap_within_viewport(true);
+                charts_col = charts_col.push(
+                    Container::new(
+                        column![
+                            row![
+                                text(param.as_str())
+                                    .size(14)
+                                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                                Space::with_width(Length::Fill),
+                                button(
+                                    text(iced_fonts::nerd::icon_to_string(Nerd::TrashCan))
+                                        .font(NERD_FONT)
+                                        .size(14),
+                                )
+                                .on_press(Message::RemoveChart(idx))
+                                .style(chart_remove_button)
+                                .padding([6, 8]),
                             ]
                             .spacing(12)
-                            .padding(16),
-                        )
-                        .style(chart_card_container),
-                    );
-                }
+                            .align_y(Alignment::Center),
+                            chart_with_tooltip,
+                        ]
+                        .spacing(12)
+                        .padding(16),
+                    )
+                    .style(chart_card_container),
+                );
             }
             Scrollable::new(
                 Container::new(charts_col)
@@ -1219,16 +1216,6 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
             .unwrap_or(false)
     }
 
-    fn table_cell_width(column_type: TableColumnType) -> f32 {
-        match column_type {
-            TableColumnType::Number => 130.0,
-            TableColumnType::Date => 140.0,
-            TableColumnType::Select => 180.0,
-            TableColumnType::Textarea => 260.0,
-            TableColumnType::Text => 190.0,
-        }
-    }
-
     if let Some(target) = app.active_file_manager {
         let schema = table_schema(target.table);
         let files = app
@@ -1441,16 +1428,101 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
         );
     }
 
+    let editable_table = responsive(move |size| editable_table(app, size.width));
+    let content = column![
+        text(app.settings.language.text("Tables", "Таблицы"))
+            .size(24)
+            .style(|theme| themed_text(theme, ACCENT_COLOR)),
+        text(localized_format!(
+            app.settings.language,
+            "{}: {} records",
+            "{}: {} записей",
+            active_schema.label(app.settings.language),
+            active_rows.len()
+        ))
+        .size(13)
+        .style(|theme| themed_text(theme, TEXT_MUTED)),
+        Space::with_height(8),
+        row![
+            table_switcher,
+            Space::with_width(Length::Fill),
+            button(app.settings.language.text("Add record", "Добавить запись"))
+                .on_press(Message::TableAddRow(active_schema.id))
+                .style(button::secondary),
+        ]
+        .align_y(Alignment::Center),
+        Space::with_height(12),
+        editable_table,
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(24);
+
+    row![
+        persistent_sidebar(app),
+        Space::with_width(16),
+        Container::new(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(themed_container)
+    ]
+    .spacing(0)
+    .padding(12)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
+    const INDEX_WIDTH: f32 = 54.0;
+    const ACTION_WIDTH: f32 = 150.0;
+    const ROW_PADDING: f32 = 10.0;
+    const CELL_SPACING: f32 = 8.0;
+    const END_SPACER_WIDTH: f32 = 1.0;
+
+    let schema = table_schema(app.active_table);
+    let active_rows = app
+        .table_rows
+        .get(&app.active_table)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let base_cell_width = |column_type| match column_type {
+        TableColumnType::Number => 130.0,
+        TableColumnType::Date => 140.0,
+        TableColumnType::Select => 180.0,
+        TableColumnType::Textarea => 260.0,
+        TableColumnType::Text => 190.0,
+    };
+    let column_count = schema.columns.len() as f32;
+    let min_width = schema
+        .columns
+        .iter()
+        .map(|column| base_cell_width(column.column_type))
+        .sum::<f32>()
+        + INDEX_WIDTH
+        + ACTION_WIDTH
+        + END_SPACER_WIDTH
+        + CELL_SPACING * (column_count + 2.0)
+        + ROW_PADDING * 2.0;
+    let width = if schema.id == TableId::Flights {
+        min_width
+    } else {
+        viewport_width.max(min_width)
+    };
+    let extra_cell_width = (width - min_width) / column_count;
+    let cell_width = |column_type| base_cell_width(column_type) + extra_cell_width;
+
     let mut header_row = row![Container::new(
         text("#")
             .size(12)
             .style(|theme| themed_text(theme, ACCENT_COLOR))
     )
-    .width(54)]
-    .spacing(8)
+    .width(INDEX_WIDTH)]
+    .spacing(CELL_SPACING)
     .align_y(Alignment::Center);
 
-    for column in active_schema.columns {
+    for column in schema.columns {
         let label = if column.required {
             format!("{} *", column.label(app.settings.language))
         } else {
@@ -1462,7 +1534,7 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                     .size(12)
                     .style(|theme| themed_text(theme, TEXT_PRIMARY)),
             )
-            .width(Length::Fixed(table_cell_width(column.column_type))),
+            .width(cell_width(column.column_type)),
         );
     }
     header_row = header_row.push(
@@ -1471,11 +1543,11 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                 .size(12)
                 .style(|theme| themed_text(theme, TEXT_PRIMARY)),
         )
-        .width(Length::Fixed(150.0)),
+        .width(ACTION_WIDTH),
     );
     header_row = header_row.push(
         Container::new(Space::with_width(1))
-            .width(Length::Fixed(1.0))
+            .width(END_SPACER_WIDTH)
             .style(|theme: &iced::Theme| {
                 let palette = theme.extended_palette();
                 iced::widget::container::Style {
@@ -1507,11 +1579,11 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                     .size(12)
                     .style(|theme| themed_text(theme, TEXT_MUTED))
             )
-            .width(Length::Fixed(54.0))]
-            .spacing(8)
+            .width(INDEX_WIDTH)]
+            .spacing(CELL_SPACING)
             .align_y(Alignment::Center);
 
-            for column in active_schema.columns {
+            for column in schema.columns {
                 let value = row_data.cells.get(column.name).cloned().unwrap_or_default();
                 let cell_control: Element<Message> = match column.column_type {
                     TableColumnType::Select => {
@@ -1589,10 +1661,8 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                         .into(),
                 };
 
-                data_row = data_row.push(
-                    Container::new(cell_control)
-                        .width(Length::Fixed(table_cell_width(column.column_type))),
-                );
+                data_row = data_row
+                    .push(Container::new(cell_control).width(cell_width(column.column_type)));
             }
 
             data_row = data_row.push(
@@ -1618,11 +1688,11 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                     .spacing(6)
                     .align_y(Alignment::Center),
                 )
-                .width(Length::Fixed(150.0)),
+                .width(ACTION_WIDTH),
             );
             data_row = data_row.push(
                 Container::new(Space::with_width(1))
-                    .width(Length::Fixed(1.0))
+                    .width(END_SPACER_WIDTH)
                     .style(|theme: &iced::Theme| {
                         let palette = theme.extended_palette();
                         iced::widget::container::Style {
@@ -1640,7 +1710,7 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
 
     let table_content = Container::new(
         column![
-            Container::new(header_row).padding(10),
+            Container::new(header_row).padding(ROW_PADDING),
             Container::new(Space::with_height(1))
                 .width(Length::Fill)
                 .style(|theme: &iced::Theme| {
@@ -1652,60 +1722,19 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                         ..Default::default()
                     }
                 }),
-            Container::new(table_rows).padding(10),
+            Container::new(table_rows).padding(ROW_PADDING),
         ]
         .spacing(0)
-        .width(Length::Shrink),
+        .width(width),
     )
     .style(chart_card_container);
 
-    let content = column![
-        text(app.settings.language.text("Tables", "Таблицы"))
-            .size(24)
-            .style(|theme| themed_text(theme, ACCENT_COLOR)),
-        text(localized_format!(
-            app.settings.language,
-            "{}: {} records",
-            "{}: {} записей",
-            active_schema.label(app.settings.language),
-            active_rows.len()
-        ))
-        .size(13)
-        .style(|theme| themed_text(theme, TEXT_MUTED)),
-        Space::with_height(8),
-        row![
-            table_switcher,
-            Space::with_width(Length::Fill),
-            button(app.settings.language.text("Add record", "Добавить запись"))
-                .on_press(Message::TableAddRow(active_schema.id))
-                .style(button::secondary),
-        ]
-        .align_y(Alignment::Center),
-        Space::with_height(12),
-        Scrollable::new(table_content)
-            .direction(scrollable::Direction::Both {
-                vertical: scrollable::Scrollbar::default(),
-                horizontal: scrollable::Scrollbar::default(),
-            })
-            .height(Length::Fill)
-            .width(Length::Fill),
-    ]
-    .spacing(4)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(24);
-
-    row![
-        persistent_sidebar(app),
-        Space::with_width(16),
-        Container::new(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(themed_container)
-    ]
-    .spacing(0)
-    .padding(12)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    Scrollable::new(table_content)
+        .direction(scrollable::Direction::Both {
+            vertical: scrollable::Scrollbar::default(),
+            horizontal: scrollable::Scrollbar::default(),
+        })
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into()
 }

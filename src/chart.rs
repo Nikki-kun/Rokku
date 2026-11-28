@@ -34,32 +34,42 @@ pub struct LogChart {
     data: Vec<(f64, f64)>,
     color_idx: usize,
     cursor_time: Option<f64>,
-    x_range: Option<(f64, f64)>,
+    x_range: (f64, f64),
 }
 
 impl LogChart {
     pub fn with_cursor(
-        _title: String,
-        data: Vec<(f64, f64)>,
+        data: &[(f64, f64)],
         color_idx: usize,
         cursor_time: Option<f64>,
-        x_range: Option<(f64, f64)>,
+        x_range: (f64, f64),
         max_chart_points: usize,
     ) -> Self {
         let max_chart_points = max_chart_points.clamp(10, 100_000);
-        let data = match x_range {
-            Some((range_start, range_end)) => {
-                let filtered = filter_series_to_range(&data, range_start, range_end);
-                downsample_series(&filtered, max_chart_points)
-            }
-            None => downsample_series(&data, max_chart_points),
-        };
+        let data = downsample_series(
+            filter_series_to_range(data, x_range.0, x_range.1),
+            max_chart_points,
+        );
         Self {
             data,
             color_idx: color_idx % CHART_COLORS.len(),
             cursor_time,
             x_range,
         }
+    }
+
+    pub fn value_at_time(&self, time: f64) -> Option<f64> {
+        if !(self.x_range.0..=self.x_range.1).contains(&time) {
+            return None;
+        }
+        let next = self.data.partition_point(|(t, _)| *t <= time);
+        let &(left_time, left_value) = self.data.get(next.checked_sub(1)?)?;
+        if left_time == time {
+            return Some(left_value);
+        }
+        let &(right_time, right_value) = self.data.get(next)?;
+        let fraction = (time - left_time) / (right_time - left_time);
+        Some(left_value + (right_value - left_value) * fraction)
     }
 }
 
@@ -71,26 +81,13 @@ impl Chart<Message> for LogChart {
         _state: &Self::State,
         mut chart: plotters_iced::ChartBuilder<DB>,
     ) {
-        if self.data.is_empty() {
-            return;
-        }
-
-        let (data_min_ts, data_max_ts): (f64, f64) = self
-            .data
-            .iter()
-            .map(|(t, _)| *t)
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), t| {
-                (a.min(t), b.max(t))
-            });
-        let (min_ts, max_ts) = self.x_range.unwrap_or((data_min_ts, data_max_ts));
-
-        let (min_val, max_val): (f64, f64) = self
-            .data
-            .iter()
-            .map(|(_, v)| *v)
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
-                (a.min(v), b.max(v))
-            });
+        let (min_ts, max_ts) = self.x_range;
+        let (min_val, max_val) = match self.data.split_first() {
+            Some((&(_, first), rest)) => rest.iter().fold((first, first), |(min, max), &(_, v)| {
+                (min.min(v), max.max(v))
+            }),
+            None => (0.0, 1.0),
+        };
 
         let val_margin = (max_val - min_val).abs().max(1.0) * 0.08;
         let val_range = (min_val - val_margin)..(max_val + val_margin);
@@ -119,23 +116,22 @@ impl Chart<Message> for LogChart {
         let line_color = CHART_COLORS[self.color_idx];
         let fill_color = line_color.mix(0.12);
 
-        chart
-            .draw_series(
-                AreaSeries::new(
-                    self.data.iter().map(|(x, y)| (*x, *y)),
-                    min_val - val_margin,
-                    fill_color,
-                )
-                .border_style(ShapeStyle::from(&line_color).stroke_width(2)),
-            )
-            .expect("draw area");
-
-        chart
-            .draw_series(LineSeries::new(
-                self.data.iter().copied(),
-                ShapeStyle::from(&line_color).stroke_width(2),
-            ))
-            .expect("draw line");
+        match self.data.as_slice() {
+            [] => {}
+            [point] => {
+                chart
+                    .draw_series(std::iter::once(Circle::new(*point, 2, line_color.filled())))
+                    .expect("draw point");
+            }
+            data => {
+                chart
+                    .draw_series(
+                        AreaSeries::new(data.iter().copied(), min_val - val_margin, fill_color)
+                            .border_style(ShapeStyle::from(&line_color).stroke_width(2)),
+                    )
+                    .expect("draw area");
+            }
+        }
 
         if let Some(ct) = self.cursor_time {
             if ct >= min_ts && ct <= max_ts {
@@ -157,6 +153,27 @@ impl Chart<Message> for LogChart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_matches_the_visible_segments_after_downsampling() {
+        let data: Vec<_> = (1..=100)
+            .map(|t| (f64::from(t), f64::from(t % 2)))
+            .collect();
+        let chart = LogChart::with_cursor(&data, 0, None, (0.0, 101.0), 10);
+        assert_eq!(chart.data.len(), 10);
+        for segment in chart.data.windows(2) {
+            let [(t1, y1), (t2, y2)] = [segment[0], segment[1]];
+            assert_eq!(chart.value_at_time(t1), Some(y1));
+            assert_eq!(chart.value_at_time((t1 + t2) / 2.0), Some((y1 + y2) / 2.0));
+        }
+        assert_eq!(chart.value_at_time(0.5), None);
+        assert_eq!(chart.value_at_time(100.0), Some(0.0));
+        assert_eq!(chart.value_at_time(100.5), None);
+
+        let before_data = LogChart::with_cursor(&data, 0, None, (0.0, 0.5), 10);
+        assert!(before_data.data.is_empty());
+        assert_eq!(before_data.value_at_time(0.25), None);
+    }
 
     #[test]
     fn test_format_axis_value() {
