@@ -1,16 +1,14 @@
 use crate::language::{localized_format, Language};
 use iced::{
     widget::{
-        button, checkbox, column, mouse_area, pick_list, responsive, row, scrollable, text,
+        button, checkbox, column, pick_list, responsive, row, scrollable, text,
         text_input, tooltip, Column, Container, Scrollable, Space,
     },
-    Alignment, Element, Length, Point,
+    Alignment, Element, Length,
 };
 use iced_fonts::{nerd::Nerd, NERD_FONT};
-use plotters_iced::ChartWidget;
 
 use crate::app::{table_schema, App, Message, SidebarItem, TableColumnType, TableId};
-use crate::chart::{LogChart, CHART_PLOT_LEFT, CHART_PLOT_RIGHT};
 use crate::table::TableOption;
 use crate::ui::{
     chart_card_container, chart_remove_button, nav_icon_button, param_add_button,
@@ -19,6 +17,7 @@ use crate::ui::{
 };
 use rokku::data::LogInfoKind;
 
+mod chart_dashboard;
 mod state_views;
 
 pub use state_views::{graph_builder_empty_view, loading_view, welcome_view};
@@ -69,45 +68,6 @@ pub(super) fn persistent_sidebar(app: &App) -> Element<'_, Message> {
     .width(50)
     .height(Length::Fill)
     .style(params_panel_container)
-    .into()
-}
-
-fn cursor_tooltip_content<'a>(
-    cursor: f64,
-    values: &[(&'a str, Option<f64>)],
-) -> Element<'a, Message> {
-    let mut rows = Column::new().spacing(3);
-    for &(param, value) in values {
-        let val_str = value
-            .map(|v| format!("{:.4}", v))
-            .unwrap_or_else(|| "—".to_string());
-        rows = rows.push(
-            row![
-                text(param)
-                    .size(11)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                Space::with_width(12),
-                text(val_str)
-                    .size(11)
-                    .style(|theme| themed_text(theme, TEXT_INFO)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        );
-    }
-
-    Container::new(
-        column![
-            text(format!("{:.2}s", cursor / 1000.0))
-                .size(11)
-                .style(|theme| themed_text(theme, ACCENT_COLOR)),
-            Space::with_height(4),
-            rows,
-        ]
-        .spacing(2)
-        .padding(10),
-    )
-    .style(themed_container)
     .into()
 }
 
@@ -453,115 +413,8 @@ pub fn charts_view(app: &App) -> Element<'_, Message> {
             .style(|theme| themed_text(theme, TEXT_MUTED))
             .into()
         } else {
-            let cursor = app.cursor_time.unwrap_or(0.0);
-            let values: Vec<_> = app
-                .active_charts
-                .iter()
-                .map(|field| (field.as_str(), app.chart_sample(field, cursor)))
-                .collect();
-            let mut charts_col = Column::new().spacing(16);
-            for (idx, param) in app.active_charts.iter().enumerate() {
-                let Some(query) = app.chart_query(param) else {
-                    continue;
-                };
-                let (zoom_start, zoom_end) = query.range;
-                let (points, error) = app.chart_display(param, query);
-                let chart = LogChart::new(
-                    points.cloned().unwrap_or_default(),
-                    idx,
-                    app.cursor_time,
-                    query.range,
-                );
-                let status: Element<Message> = match (points, error) {
-                    (None, None) => text(
-                        app.settings
-                            .language
-                            .text("Loading chart data…", "Загрузка данных графика…"),
-                    )
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_MUTED))
-                    .into(),
-                    (_, Some(error)) => text(error)
-                        .size(12)
-                        .style(|theme| themed_text(theme, TEXT_ERROR))
-                        .into(),
-                    (Some(_), None) => Space::with_height(0).into(),
-                };
-                let param_clone = param.clone();
-                let param_for_scroll = param.clone();
-                let chart_widget_width = if let Some((_, w)) = app.chart_bounds {
-                    w.max(1.0)
-                } else {
-                    (app.chart_width - 546.0).max(100.0)
-                };
-                let plot_width = (chart_widget_width - CHART_PLOT_LEFT - CHART_PLOT_RIGHT).max(1.0);
-                let zoomed_time_range = zoom_end - zoom_start;
-                let chart_with_cursor = mouse_area(
-                    ChartWidget::new(chart)
-                        .width(Length::Fixed(chart_widget_width))
-                        .height(Length::Fixed(300.0)),
-                )
-                .on_press(Message::ChartPanStart(param_clone.clone()))
-                .on_release(Message::ChartPanEnd)
-                .on_move(move |p: Point| {
-                    let is_panning = matches!(
-                        app.chart_pan_state,
-                        Some((ref pan_param, _)) if pan_param == &param_clone
-                    );
-                    if is_panning {
-                        let delta_time = match app.chart_pan_state {
-                            Some((_, Some(last_x))) => {
-                                let delta_x = p.x - last_x;
-                                (delta_x as f64 / plot_width as f64) * zoomed_time_range
-                            }
-                            _ => 0.0,
-                        };
-                        Message::ChartPanMove(param_clone.clone(), delta_time, p.x)
-                    } else {
-                        let pos_in_plot = (p.x - CHART_PLOT_LEFT).max(0.0);
-                        let frac = (pos_in_plot / plot_width).min(1.0) as f64;
-                        Message::SetCursorTime(zoom_start + frac * zoomed_time_range)
-                    }
-                })
-                .on_scroll(move |delta| Message::ChartZoom(param_for_scroll.clone(), delta));
-                let chart_with_tooltip = tooltip(
-                    chart_with_cursor,
-                    cursor_tooltip_content(cursor, &values),
-                    iced::widget::tooltip::Position::FollowCursor,
-                )
-                .gap(8)
-                .padding(6)
-                .snap_within_viewport(true);
-                charts_col = charts_col.push(
-                    Container::new(
-                        column![
-                            row![
-                                text(param.as_str())
-                                    .size(14)
-                                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                                Space::with_width(Length::Fill),
-                                button(
-                                    text(iced_fonts::nerd::icon_to_string(Nerd::TrashCan))
-                                        .font(NERD_FONT)
-                                        .size(14),
-                                )
-                                .on_press(Message::RemoveChart(idx))
-                                .style(chart_remove_button)
-                                .padding([6, 8]),
-                            ]
-                            .spacing(12)
-                            .align_y(Alignment::Center),
-                            status,
-                            chart_with_tooltip,
-                        ]
-                        .spacing(12)
-                        .padding(16),
-                    )
-                    .style(chart_card_container),
-                );
-            }
             Scrollable::new(
-                Container::new(charts_col)
+                Container::new(chart_dashboard::dashboard(app))
                     .width(Length::Fill)
                     .padding(iced::Padding {
                         top: 0.0,

@@ -7,8 +7,18 @@ use rokku::data::filter_series_to_range;
 
 use crate::app::{ChartPoints, Message};
 
-pub const CHART_PLOT_LEFT: f32 = 65.0;
-pub const CHART_PLOT_RIGHT: f32 = 15.0;
+const CHART_MARGIN: u32 = 15;
+const CHART_Y_LABEL_WIDTH: u32 = 50;
+
+pub fn plot_insets(width: f32) -> (u32, u32) {
+    let margin = if width >= 100.0 { CHART_MARGIN } else { 0 };
+    let y_labels = if width >= 140.0 {
+        CHART_Y_LABEL_WIDTH
+    } else {
+        0
+    };
+    (margin + y_labels, margin)
+}
 
 // Gruvbox dark2
 const CHART_GRID: RGBColor = RGBColor(0x50, 0x49, 0x45);
@@ -35,6 +45,7 @@ pub struct LogChart {
     color_idx: usize,
     cursor_time: Option<f64>,
     x_range: (f64, f64),
+    width: f32,
 }
 
 impl LogChart {
@@ -43,12 +54,14 @@ impl LogChart {
         color_idx: usize,
         cursor_time: Option<f64>,
         x_range: (f64, f64),
+        width: f32,
     ) -> Self {
         Self {
             data,
             color_idx: color_idx % CHART_COLORS.len(),
             cursor_time,
             x_range,
+            width,
         }
     }
 }
@@ -73,10 +86,14 @@ impl Chart<Message> for LogChart {
         let val_margin = (max_val - min_val).abs().max(1.0) * 0.08;
         let val_range = (min_val - val_margin)..(max_val + val_margin);
 
+        let (left, right) = plot_insets(self.width);
         let mut chart = chart
             .x_label_area_size(35)
-            .y_label_area_size(50)
-            .margin(15)
+            .y_label_area_size(left - right)
+            .margin_left(right)
+            .margin_right(right)
+            .margin_top(CHART_MARGIN)
+            .margin_bottom(CHART_MARGIN)
             .build_cartesian_2d(min_ts..max_ts, val_range)
             .expect("build chart");
 
@@ -91,7 +108,7 @@ impl Chart<Message> for LogChart {
             .label_style(label_style)
             .x_label_formatter(&|v| format!("{:.decimals$}s", v / 1000.0))
             .y_label_formatter(&|v| format_axis_value(*v))
-            .x_labels(8)
+            .x_labels(((self.width as usize) / 75).clamp(1, 8))
             .y_labels(6)
             .draw()
             .expect("draw mesh");

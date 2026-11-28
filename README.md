@@ -30,4 +30,5 @@ Run `cargo test --no-default-features --lib` to check the shared log reader with
 2. Drag a `.bin` or `.ulg` file onto the window, or click to open the file picker
 3. Expand parameter groups in the left panel and click **+** to add a chart
 4. Move the cursor over charts to see values at any time point
-5. Click the trash icon to remove a chart
+5. Drag a chart by its grip onto another chart to place them side by side. Repeat on either chart to split that space again.
+6. Click the trash icon to remove a chart

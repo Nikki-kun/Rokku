@@ -5,6 +5,7 @@
 
 mod app;
 mod chart;
+mod chart_layout;
 mod config;
 mod language;
 mod storage;

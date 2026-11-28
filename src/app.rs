@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use iced::{event, keyboard, mouse, window, Subscription, Task};
 
+use crate::chart_layout::{ChartLayout, CHART_CARD_PADDING, CHART_SPACING};
 use crate::config::{self, AppConfig, LocalProfile};
 use crate::language::{localized_format, Language};
 use crate::table::{self, Attachment, RecordId, TableOption, TableRows};
@@ -25,7 +26,6 @@ const DATA_PANEL_SPACER: f32 = 24.0;
 const DATA_PANEL_SPACING: f32 = 10.0;
 const CHARTS_COLUMN_PADDING: f32 = 20.0;
 const CHARTS_SCROLL_RIGHT_PADDING: f32 = 16.0;
-const CHART_CARD_PADDING: f32 = 16.0;
 const SCROLLBAR_COMPENSATION: f32 = 12.0;
 
 fn compute_chart_widget_width(window_width: f32) -> f32 {
@@ -60,6 +60,11 @@ pub enum Message {
     ChartLoaded(String, u64, Result<ChartPoints, String>),
     AddChart(String),
     RemoveChart(usize),
+    ChartDragStart(String),
+    ChartDragEntered(String),
+    ChartDragLeft(String),
+    ChartDroppedOn(String),
+    ChartPointerReleased,
     SetCursorTime(f64),
     WindowResized((iced::window::Id, iced::Size)),
     ParamSearchChanged(String),
@@ -167,13 +172,15 @@ pub struct App {
     pub expanded_groups: std::collections::HashSet<String>,
     pub param_search: String,
     pub active_charts: Vec<String>,
+    pub chart_layout: Vec<ChartLayout>,
+    pub chart_drag: Option<String>,
+    pub chart_drop_target: Option<String>,
     pub chart_zoom: HashMap<String, (f64, f64)>,
     pub chart_pan_state: Option<(String, Option<f32>)>,
     pub cursor_time: Option<f64>,
     pub load_error: Option<String>,
     pub is_loading: bool,
-    pub chart_width: f32,
-    pub chart_bounds: Option<(f32, f32)>,
+    chart_width: f32,
     pub active_sidebar: SidebarItem,
     pub show_welcome: bool,
     pub show_log_info: bool,
@@ -590,13 +597,15 @@ impl App {
             expanded_groups: std::collections::HashSet::new(),
             param_search: String::new(),
             active_charts: Vec::new(),
+            chart_layout: Vec::new(),
+            chart_drag: None,
+            chart_drop_target: None,
             chart_zoom: HashMap::new(),
             chart_pan_state: None,
             cursor_time: None,
             load_error: None,
             is_loading: false,
-            chart_width: 1200.0,
-            chart_bounds: None,
+            chart_width: compute_chart_widget_width(1200.0),
             active_sidebar: SidebarItem::GraphBuilder,
             show_welcome: true,
             show_log_info: false,
@@ -629,7 +638,7 @@ impl App {
     }
 
     pub fn subscription(_state: &App) -> Subscription<Message> {
-        let global_events = event::listen_with(move |event, _status, _window| match event {
+        let global_events = event::listen_with(move |event, status, _window| match event {
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::FileDropped(path))
             }
@@ -640,6 +649,20 @@ impl App {
                     None
                 }
             }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if status == event::Status::Ignored =>
+            {
+                Some(Message::ChartPointerReleased)
+            }
+            iced::Event::Touch(iced::touch::Event::FingerLifted { .. })
+                if status == event::Status::Ignored =>
+            {
+                Some(Message::ChartPointerReleased)
+            }
+            iced::Event::Touch(iced::touch::Event::FingerLost { .. }) => {
+                Some(Message::ChartPointerReleased)
+            }
+            iced::Event::Window(window::Event::Unfocused) => Some(Message::ChartPointerReleased),
             _ => None,
         });
         let resize = window::resize_events().map(Message::WindowResized);
@@ -670,14 +693,11 @@ impl App {
                 self.log_info_search.clear();
                 self.load_error = None;
                 self.active_charts.clear();
+                self.chart_layout.clear();
                 self.chart_zoom.clear();
-                self.chart_pan_state = None;
+                self.cancel_chart_interaction();
                 self.expanded_groups.clear();
                 self.cursor_time = Some(0.0);
-                if self.chart_bounds.is_none() {
-                    let chart_widget_width = compute_chart_widget_width(self.chart_width);
-                    self.chart_bounds = Some((0.0, chart_widget_width));
-                }
             }
             Err(e) => {
                 log::error!("Parse failed: {}", e);
@@ -687,6 +707,7 @@ impl App {
     }
 
     fn request_parse(&mut self, path: PathBuf) -> Task<Message> {
+        self.cancel_chart_interaction();
         self.show_welcome = false;
         self.active_sidebar = SidebarItem::GraphBuilder;
         self.is_loading = true;
@@ -740,10 +761,10 @@ impl App {
             .get(field)
             .copied()
             .or_else(|| Self::chart_time_range(source, field))?;
-        let width = self.chart_bounds.map_or_else(
-            || compute_chart_widget_width(self.chart_width),
-            |(_, width)| width,
-        );
+        let depth = ChartLayout::depth_in(&self.chart_layout, field).unwrap_or(0);
+        let card_width = self.chart_width + CHART_CARD_PADDING * 2.0;
+        let card_width = (0..depth).fold(card_width, |width, _| (width - CHART_SPACING) / 2.0);
+        let width = (card_width - CHART_CARD_PADDING * 2.0).max(1.0);
         // A few pixels of resizing do not merit a new downsampling pass.
         let width = (width as usize).div_ceil(128).saturating_mul(128);
         let limit = self
@@ -752,6 +773,12 @@ impl App {
             .clamp(10, 100_000)
             .min(width.saturating_mul(2).max(10));
         Some(ChartQuery { range, limit })
+    }
+
+    fn cancel_chart_interaction(&mut self) {
+        self.chart_drag = None;
+        self.chart_drop_target = None;
+        self.chart_pan_state = None;
     }
 
     pub fn chart_display(
@@ -873,6 +900,7 @@ impl App {
             Message::AddChart(param) => {
                 if !state.active_charts.contains(&param) {
                     state.active_charts.push(param.clone());
+                    state.chart_layout.push(ChartLayout::Chart(param.clone()));
                     return state.refresh_chart(&param);
                 }
                 Task::none()
@@ -881,21 +909,53 @@ impl App {
                 if idx < state.active_charts.len() {
                     let param = state.active_charts[idx].clone();
                     state.active_charts.remove(idx);
+                    ChartLayout::remove(&mut state.chart_layout, &param);
                     state.chart_zoom.remove(&param);
                     state.chart_data.remove(&param);
-                    Task::none()
-                } else {
-                    Task::none()
+                    state.cancel_chart_interaction();
+                    return state.refresh_charts();
                 }
+                Task::none()
+            }
+            Message::ChartDragStart(param) => {
+                if state.active_charts.contains(&param) && state.chart_drag.is_none() {
+                    state.cancel_chart_interaction();
+                    state.chart_drag = Some(param);
+                }
+                Task::none()
+            }
+            Message::ChartDragEntered(param) => {
+                if state.chart_drag.as_ref().is_some_and(|source| source != &param) {
+                    state.chart_drop_target = Some(param);
+                }
+                Task::none()
+            }
+            Message::ChartDragLeft(param) => {
+                if state.chart_drop_target.as_ref() == Some(&param) {
+                    state.chart_drop_target = None;
+                }
+                Task::none()
+            }
+            Message::ChartDroppedOn(target) => {
+                let source = state.chart_drag.take();
+                state.cancel_chart_interaction();
+                if let Some(source) = source {
+                    if ChartLayout::move_next_to(&mut state.chart_layout, &source, &target) {
+                        return state.refresh_charts();
+                    }
+                }
+                Task::none()
+            }
+            Message::ChartPointerReleased => {
+                state.cancel_chart_interaction();
+                Task::none()
             }
             Message::SetCursorTime(t) => {
                 state.cursor_time = Some(t);
                 Task::none()
             }
             Message::WindowResized((_, size)) => {
-                state.chart_width = size.width;
-                let chart_widget_width = compute_chart_widget_width(size.width);
-                state.chart_bounds = Some((0.0, chart_widget_width));
+                state.chart_width = compute_chart_widget_width(size.width);
                 state.refresh_charts()
             }
             Message::ParamSearchChanged(s) => {
@@ -1016,6 +1076,7 @@ impl App {
                 Task::none()
             }
             Message::SidebarSelected(item) => {
+                state.cancel_chart_interaction();
                 state.show_welcome = false;
                 state.active_sidebar = item;
                 Task::none()
@@ -1299,6 +1360,11 @@ impl App {
                 state.save_settings()
             }
             Message::EscapeToWelcome => {
+                let was_dragging = state.chart_drag.is_some();
+                state.cancel_chart_interaction();
+                if was_dragging {
+                    return Task::none();
+                }
                 state.show_welcome = true;
                 state.active_file_manager = None;
                 state.load_request_id += 1;
@@ -1409,6 +1475,63 @@ mod tests {
         let _ = App::update(&mut app, Message::SettingsSaved(Ok(())));
         assert!(app.settings_save_in_flight);
         assert!(!app.settings_dirty);
+    }
+
+    #[test]
+    fn chart_moves_into_nested_splits_and_reclaims_space_when_removed() {
+        use ChartLayout::{Chart, Split};
+
+        let chart = |field: &str| Chart(field.into());
+        let split = |left, right| Split(Box::new(left), Box::new(right));
+        let mut app = app();
+        app.records = Some(Arc::<ParsedLog>::default());
+        app.settings.max_chart_points = 5_000;
+        for field in ["A", "B", "C", "D"] {
+            app.chart_zoom.insert(field.into(), (0.0, 100.0));
+            let _ = App::update(&mut app, Message::AddChart(field.into()));
+        }
+        let full_width_query = app.chart_query("B").unwrap();
+        assert_eq!(
+            app.chart_layout,
+            vec![chart("A"), chart("B"), chart("C"), chart("D")]
+        );
+
+        let _ = App::update(&mut app, Message::SetCursorTime(37.5));
+        let move_chart = |app: &mut App, source: &str, target: &str| {
+            let _ = App::update(app, Message::ChartDragStart(source.into()));
+            let _ = App::update(app, Message::ChartDroppedOn(target.into()));
+        };
+        move_chart(&mut app, "B", "A");
+        move_chart(&mut app, "C", "B");
+        assert_eq!(
+            app.chart_layout,
+            vec![split(chart("A"), split(chart("B"), chart("C"))), chart("D")]
+        );
+        assert!(app.chart_query("B").unwrap().limit < full_width_query.limit);
+        assert_eq!(app.cursor_time, Some(37.5));
+
+        move_chart(&mut app, "B", "D");
+        assert_eq!(
+            app.chart_layout,
+            vec![split(chart("A"), chart("C")), split(chart("D"), chart("B"))]
+        );
+        let _ = App::update(&mut app, Message::RemoveChart(3));
+        assert_eq!(
+            app.chart_layout,
+            vec![split(chart("A"), chart("C")), chart("B")]
+        );
+        assert_eq!(app.chart_query("B"), Some(full_width_query));
+
+        move_chart(&mut app, "A", "A");
+        let _ = App::update(&mut app, Message::ChartDragStart("C".into()));
+        let _ = App::update(&mut app, Message::ChartDragEntered("B".into()));
+        let _ = App::update(&mut app, Message::ChartPointerReleased);
+        assert_eq!(
+            app.chart_layout,
+            vec![split(chart("A"), chart("C")), chart("B")]
+        );
+        assert!(app.chart_drag.is_none());
+        assert!(app.chart_drop_target.is_none());
     }
 
     #[test]
