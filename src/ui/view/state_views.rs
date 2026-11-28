@@ -18,17 +18,27 @@ pub fn welcome_view(app: &App) -> Element<'_, Message> {
         text("Rokku")
             .size(42)
             .style(|theme| themed_text(theme, ACCENT_COLOR)),
-        text("Просмотрщик логов ArduPilot")
-            .size(16)
-            .style(|theme| themed_text(theme, TEXT_MUTED)),
+        text(app.settings.language.text(
+            "ArduPilot and PX4 Log Viewer",
+            "Просмотрщик логов ArduPilot"
+        ))
+        .size(16)
+        .style(|theme| themed_text(theme, TEXT_MUTED)),
         Space::with_height(8),
-        text("Загрузите Dataflash лог для анализа полёта")
-            .size(13)
-            .style(|theme| themed_text(theme, TEXT_DIM)),
+        text(app.settings.language.text(
+            "Load a flight log to analyze a flight",
+            "Загрузите Dataflash лог для анализа полёта"
+        ))
+        .size(13)
+        .style(|theme| themed_text(theme, TEXT_DIM)),
         Space::with_height(20),
-        button("Открыть графопостроитель")
-            .on_press(Message::SidebarSelected(SidebarItem::GraphBuilder))
-            .style(button::secondary),
+        button(
+            app.settings
+                .language
+                .text("Open log viewer", "Открыть графопостроитель")
+        )
+        .on_press(Message::SidebarSelected(SidebarItem::GraphBuilder))
+        .style(button::secondary),
         Space::with_height(Length::FillPortion(3)),
     ]
     .spacing(4)
@@ -60,12 +70,19 @@ pub fn graph_builder_empty_view(app: &App) -> Element<'_, Message> {
                     .size(48)
                     .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
                 Space::with_height(12),
-                text("Перетащите .bin или .ulg файл сюда")
-                    .size(16)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-                text("или нажмите для выбора файла")
-                    .size(13)
-                    .style(|theme| themed_text(theme, TEXT_MUTED)),
+                text(app.settings.language.text(
+                    "Drop a .bin or .ulg file here",
+                    "Перетащите .bin или .ulg файл сюда"
+                ))
+                .size(16)
+                .style(|theme| themed_text(theme, TEXT_PRIMARY)),
+                text(
+                    app.settings
+                        .language
+                        .text("or click to choose a file", "или нажмите для выбора файла")
+                )
+                .size(13)
+                .style(|theme| themed_text(theme, TEXT_MUTED)),
             ]
             .spacing(4)
             .align_x(Alignment::Center)
@@ -80,9 +97,13 @@ pub fn graph_builder_empty_view(app: &App) -> Element<'_, Message> {
 
     let error_block: Element<Message> = if let Some(ref err) = app.load_error {
         column![
-            text("Ошибка загрузки:")
-                .size(12)
-                .style(|theme| themed_text(theme, TEXT_ERROR)),
+            text(
+                app.settings
+                    .language
+                    .text("Failed to load:", "Ошибка загрузки:")
+            )
+            .size(12)
+            .style(|theme| themed_text(theme, TEXT_ERROR)),
             text(err.as_str())
                 .size(12)
                 .style(|theme| themed_text(theme, TEXT_PRIMARY)),
@@ -94,7 +115,7 @@ pub fn graph_builder_empty_view(app: &App) -> Element<'_, Message> {
     };
 
     let content = column![
-        text("Графопостроитель")
+        text(app.settings.language.text("Log Viewer", "Графопостроитель"))
             .size(24)
             .style(|theme| themed_text(theme, ACCENT_COLOR)),
         Space::with_height(8),
@@ -125,13 +146,21 @@ pub fn graph_builder_empty_view(app: &App) -> Element<'_, Message> {
 pub fn loading_view(app: &App) -> Element<'_, Message> {
     let content = column![
         Space::with_height(Length::Fill),
-        text("Загрузка и парсинг лога...")
-            .size(16)
-            .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
+        text(
+            app.settings
+                .language
+                .text("Loading and parsing log...", "Загрузка и парсинг лога...")
+        )
+        .size(16)
+        .style(|theme| themed_text(theme, TEXT_HIGHLIGHT)),
         Space::with_height(8),
-        text("Пожалуйста, подождите")
-            .size(13)
-            .style(|theme| themed_text(theme, TEXT_MUTED)),
+        text(
+            app.settings
+                .language
+                .text("Please wait", "Пожалуйста, подождите")
+        )
+        .size(13)
+        .style(|theme| themed_text(theme, TEXT_MUTED)),
         Space::with_height(Length::Fill),
     ]
     .spacing(4)

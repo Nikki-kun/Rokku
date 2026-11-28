@@ -7,7 +7,9 @@ use iced::{event, keyboard, mouse, window, Subscription, Task};
 
 use crate::config::{self, AppConfig};
 use crate::data::{LogInfoEntry, ParamGroup, ParsedLog};
+use crate::language::{localized_format, Language};
 use crate::parser::parse_log;
+use crate::table::TableOption;
 pub use crate::table::{table_schema, TableColumnType, TableFileManagerTarget, TableId, TableRow};
 use crate::ui::{
     charts_view, graph_builder_empty_view, loading_view, profile_view, settings_view, welcome_view,
@@ -67,13 +69,13 @@ pub enum Message {
     ToggleLogInfo,
     LogInfoSearchChanged(String),
     SidebarSelected(SidebarItem),
+    SettingsLanguageChanged(Language),
     SettingsPaletteChanged(String),
     SettingsServerAddressChanged(String),
     SettingsStrictTableFileBindingChanged(bool),
     SettingsMaxChartPointsChanged(String),
     SettingsOpenConfigRequested,
     SettingsOpenConfigFinished(Result<(), String>),
-    SaveSettingsFinished(Result<(), String>),
     TableSelected(TableId),
     TableAddRow(TableId),
     TableRemoveRow(TableId, usize),
@@ -106,6 +108,51 @@ pub enum Message {
     ProfileAvatarSelected(Option<PathBuf>),
     ProfileSaveChanges,
     EscapeToWelcome,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ProfileStatus {
+    MissingRegistrationFields,
+    InvalidEmail,
+    Created,
+    MissingCredentials,
+    SignedIn,
+    MissingProfileFields,
+    Saved,
+}
+
+impl ProfileStatus {
+    pub fn label(self, language: Language) -> &'static str {
+        match self {
+            Self::MissingRegistrationFields => language.text(
+                "Enter your name, email and password",
+                "Заполни имя, email и пароль",
+            ),
+            Self::InvalidEmail => {
+                language.text("Enter a valid email address", "Введите корректный email")
+            }
+            Self::Created => language.text("Profile created", "Профиль создан"),
+            Self::MissingCredentials => {
+                language.text("Enter your email and password", "Введите email и пароль")
+            }
+            Self::SignedIn => language.text("Signed in", "Вход выполнен"),
+            Self::MissingProfileFields => language.text(
+                "Name and email cannot be empty",
+                "Имя и email не могут быть пустыми",
+            ),
+            Self::Saved => language.text("Profile changes saved", "Изменения профиля сохранены"),
+        }
+    }
+
+    pub fn is_error(self) -> bool {
+        matches!(
+            self,
+            Self::MissingRegistrationFields
+                | Self::InvalidEmail
+                | Self::MissingCredentials
+                | Self::MissingProfileFields
+        )
+    }
 }
 
 pub struct App {
@@ -145,7 +192,7 @@ pub struct App {
     pub profile_email: String,
     pub profile_bio: String,
     pub profile_avatar_path: Option<String>,
-    pub profile_status: Option<String>,
+    pub profile_status: Option<ProfileStatus>,
 }
 
 impl App {
@@ -219,20 +266,29 @@ impl App {
         )
     }
 
-    pub fn table_reference_options(&self, table: TableId) -> Vec<String> {
+    pub fn table_reference_options(&self, table: TableId) -> Vec<TableOption> {
         let Some(rows) = self.table_rows.get(&table) else {
             return Vec::new();
         };
 
         let mut options = Vec::with_capacity(rows.len());
         for (idx, row) in rows.iter().enumerate() {
+            let fallback = |english, russian| TableOption {
+                value: format!("{} {}", russian, idx + 1),
+                label: format!(
+                    "{} {}",
+                    self.settings.language.text(english, russian),
+                    idx + 1
+                ),
+            };
             let label = match table {
                 TableId::Missions => row
                     .cells
                     .get("missionObjective")
                     .filter(|v| !v.trim().is_empty())
                     .cloned()
-                    .unwrap_or_else(|| format!("Миссия {}", idx + 1)),
+                    .map(TableOption::plain)
+                    .unwrap_or_else(|| fallback("Mission", "Миссия")),
                 TableId::Drones => {
                     let factory = row
                         .cells
@@ -247,13 +303,13 @@ impl App {
                         .filter(|v| !v.is_empty())
                         .unwrap_or("");
                     if !factory.is_empty() && !alternative.is_empty() {
-                        format!("{} ({})", factory, alternative)
+                        TableOption::plain(format!("{} ({})", factory, alternative))
                     } else if !factory.is_empty() {
-                        factory.to_string()
+                        TableOption::plain(factory.to_string())
                     } else if !alternative.is_empty() {
-                        alternative.to_string()
+                        TableOption::plain(alternative.to_string())
                     } else {
-                        format!("Борт {}", idx + 1)
+                        fallback("Aircraft", "Борт")
                     }
                 }
                 TableId::Flights => row
@@ -261,7 +317,8 @@ impl App {
                     .get("mission")
                     .filter(|v| !v.trim().is_empty())
                     .cloned()
-                    .unwrap_or_else(|| format!("Полет {}", idx + 1)),
+                    .map(TableOption::plain)
+                    .unwrap_or_else(|| fallback("Flight", "Полет")),
             };
             options.push(label);
         }
@@ -293,18 +350,22 @@ impl App {
         }
     }
 
-    fn save_settings_task(settings: AppConfig) -> Task<Message> {
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || config::save_config(&settings))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Ошибка сохранения задачи: {}", e)))
-            },
-            Message::SaveSettingsFinished,
-        )
+    fn save_settings(&mut self) -> Task<Message> {
+        let language = self.settings.language;
+        let path = config::config_path();
+        self.settings_status = Some(match config::save_config(&self.settings) {
+            Ok(()) => localized_format!(
+                language,
+                "Settings saved: {}",
+                "Настройки сохранены: {}",
+                path.display()
+            ),
+            Err(error) => error,
+        });
+        Task::none()
     }
 
-    fn open_config_in_system(path: &PathBuf) -> Result<(), String> {
+    fn open_config_in_system(path: &PathBuf, language: Language) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             let status = Command::new("cmd")
@@ -313,11 +374,23 @@ impl App {
                 .arg("")
                 .arg(path.as_os_str())
                 .status()
-                .map_err(|e| format!("Не удалось запустить открытие конфига: {}", e))?;
+                .map_err(|e| {
+                    localized_format!(
+                        language,
+                        "Could not launch the configuration editor: {}",
+                        "Не удалось запустить открытие конфига: {}",
+                        e
+                    )
+                })?;
             if status.success() {
                 return Ok(());
             }
-            return Err(format!("Команда открытия завершилась с кодом: {:?}", status.code()));
+            return Err(localized_format!(
+                language,
+                "The open command exited with code: {:?}",
+                "Команда открытия завершилась с кодом: {:?}",
+                status.code()
+            ));
         }
 
         #[cfg(target_os = "linux")]
@@ -325,11 +398,23 @@ impl App {
             let status = Command::new("xdg-open")
                 .arg(path.as_os_str())
                 .status()
-                .map_err(|e| format!("Не удалось запустить xdg-open: {}", e))?;
+                .map_err(|e| {
+                    localized_format!(
+                        language,
+                        "Could not launch xdg-open: {}",
+                        "Не удалось запустить xdg-open: {}",
+                        e
+                    )
+                })?;
             if status.success() {
                 return Ok(());
             }
-            return Err(format!("Команда xdg-open завершилась с кодом: {:?}", status.code()));
+            return Err(localized_format!(
+                language,
+                "xdg-open exited with code: {:?}",
+                "Команда xdg-open завершилась с кодом: {:?}",
+                status.code()
+            ));
         }
 
         #[cfg(target_os = "macos")]
@@ -337,43 +422,72 @@ impl App {
             let status = Command::new("open")
                 .arg(path.as_os_str())
                 .status()
-                .map_err(|e| format!("Не удалось запустить open: {}", e))?;
+                .map_err(|e| {
+                    localized_format!(
+                        language,
+                        "Could not launch open: {}",
+                        "Не удалось запустить open: {}",
+                        e
+                    )
+                })?;
             if status.success() {
                 return Ok(());
             }
-            return Err(format!("Команда open завершилась с кодом: {:?}", status.code()));
+            return Err(localized_format!(
+                language,
+                "open exited with code: {:?}",
+                "Команда open завершилась с кодом: {:?}",
+                status.code()
+            ));
         }
 
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
-            Err("Открытие конфига не поддерживается на этой ОС".to_string())
+            Err(language
+                .text(
+                    "Opening the configuration is unsupported on this OS",
+                    "Открытие конфига не поддерживается на этой ОС",
+                )
+                .to_string())
         }
     }
 
-    fn open_config_file_task(settings: AppConfig) -> Task<Message> {
+    fn open_config_file_task(&mut self) -> Task<Message> {
+        let path = config::config_path();
+        if !path.exists() {
+            if let Err(error) = config::save_config(&self.settings) {
+                self.settings_status = Some(error);
+                return Task::none();
+            }
+        }
+        let language = self.settings.language;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    let path = config::config_path();
-                    if !path.exists() {
-                        config::save_config(&settings)?;
-                    }
-                    Self::open_config_in_system(&path)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("Ошибка открытия конфига: {}", e)))
+                tokio::task::spawn_blocking(move || Self::open_config_in_system(&path, language))
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(localized_format!(
+                            language,
+                            "Could not open the configuration: {}",
+                            "Ошибка открытия конфига: {}",
+                            e
+                        ))
+                    })
             },
             Message::SettingsOpenConfigFinished,
         )
     }
 
-    fn open_file_picker_task() -> Task<Message> {
+    fn open_file_picker_task(language: Language) -> Task<Message> {
         Task::perform(
-            async {
-                tokio::task::spawn_blocking(|| {
+            async move {
+                tokio::task::spawn_blocking(move || {
                     rfd::FileDialog::new()
-                        .add_filter("ArduPilot / PX4 logs", &["bin", "ulg"])
-                        .set_title("Выберите файл лога")
+                        .add_filter(
+                            language.text("ArduPilot / PX4 logs", "Логи ArduPilot / PX4"),
+                            &["bin", "ulg"],
+                        )
+                        .set_title(language.text("Choose a log file", "Выберите файл лога"))
                         .pick_file()
                 })
                 .await
@@ -384,12 +498,19 @@ impl App {
         )
     }
 
-    fn open_table_files_picker_task(table: TableId, row_index: usize) -> Task<Message> {
+    fn open_table_files_picker_task(
+        table: TableId,
+        row_index: usize,
+        language: Language,
+    ) -> Task<Message> {
         Task::perform(
             async move {
-                let files = tokio::task::spawn_blocking(|| {
+                let files = tokio::task::spawn_blocking(move || {
                     rfd::FileDialog::new()
-                        .set_title("Выберите файлы для прикрепления")
+                        .set_title(
+                            language
+                                .text("Choose files to attach", "Выберите файлы для прикрепления"),
+                        )
                         .pick_files()
                 })
                 .await
@@ -402,13 +523,16 @@ impl App {
         )
     }
 
-    fn open_avatar_picker_task() -> Task<Message> {
+    fn open_avatar_picker_task(language: Language) -> Task<Message> {
         Task::perform(
-            async {
-                tokio::task::spawn_blocking(|| {
+            async move {
+                tokio::task::spawn_blocking(move || {
                     rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                        .set_title("Выберите аватар")
+                        .add_filter(
+                            language.text("Images", "Изображения"),
+                            &["png", "jpg", "jpeg", "webp"],
+                        )
+                        .set_title(language.text("Choose an avatar", "Выберите аватар"))
                         .pick_file()
                 })
                 .await
@@ -426,7 +550,9 @@ impl App {
                 log::warn!("{}", e);
                 (
                     AppConfig::default(),
-                    Some(format!(
+                    Some(localized_format!(
+                        Language::default(),
+                        "Could not load the configuration. Defaults are in use: {}",
                         "Конфиг не загружен, использованы значения по умолчанию: {}",
                         e
                     )),
@@ -483,7 +609,9 @@ impl App {
 
     pub fn subscription(_state: &App) -> Subscription<Message> {
         let global_events = event::listen_with(move |event, _status, _window| match event {
-            iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            iced::Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::FileDropped(path))
+            }
             iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
                 if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                     Some(Message::EscapeToWelcome)
@@ -542,7 +670,7 @@ impl App {
         }
     }
 
-    pub fn start_parse(path: PathBuf) -> Task<Message> {
+    pub fn start_parse(path: PathBuf, language: Language) -> Task<Message> {
         log::info!("Loading log file: {}", path.display());
         Task::perform(
             async move {
@@ -551,7 +679,11 @@ impl App {
                     parse_log(&path_clone.to_string_lossy()).map_err(|e| e.to_string())
                 })
                 .await
-                .unwrap_or_else(|_| Err("Парсинг прерван".to_string()));
+                .unwrap_or_else(|_| {
+                    Err(language
+                        .text("Log parsing was interrupted", "Парсинг прерван")
+                        .to_string())
+                });
                 (path, result)
             },
             Message::ParseComplete,
@@ -565,12 +697,12 @@ impl App {
                 state.active_sidebar = SidebarItem::GraphBuilder;
                 state.is_loading = true;
                 state.load_error = None;
-                App::start_parse(path)
+                App::start_parse(path, state.settings.language)
             }
             Message::OpenFilePicker => {
                 state.show_welcome = false;
                 state.active_sidebar = SidebarItem::GraphBuilder;
-                App::open_file_picker_task()
+                App::open_file_picker_task(state.settings.language)
             }
             Message::FileSelected(path) => {
                 if let Some(p) = path {
@@ -578,7 +710,7 @@ impl App {
                     state.active_sidebar = SidebarItem::GraphBuilder;
                     state.is_loading = true;
                     state.load_error = None;
-                    App::start_parse(p)
+                    App::start_parse(p, state.settings.language)
                 } else {
                     Task::none()
                 }
@@ -747,17 +879,21 @@ impl App {
                 state.active_sidebar = item;
                 Task::none()
             }
+            Message::SettingsLanguageChanged(language) => {
+                state.settings.language = language;
+                state.save_settings()
+            }
             Message::SettingsPaletteChanged(value) => {
                 state.settings.palette = config::normalize_palette(&value);
-                App::save_settings_task(state.settings.clone())
+                state.save_settings()
             }
             Message::SettingsServerAddressChanged(value) => {
                 state.settings.server_address = value;
-                App::save_settings_task(state.settings.clone())
+                state.save_settings()
             }
             Message::SettingsStrictTableFileBindingChanged(value) => {
                 state.settings.strict_table_file_binding = value;
-                App::save_settings_task(state.settings.clone())
+                state.save_settings()
             }
             Message::SettingsMaxChartPointsChanged(value) => {
                 state.max_chart_points_input = value;
@@ -770,32 +906,32 @@ impl App {
                 if let Some(parsed_points) = parsed_points {
                     state.settings.max_chart_points = parsed_points;
                     state.settings_status = None;
-                    App::save_settings_task(state.settings.clone())
+                    state.save_settings()
                 } else {
-                    state.settings_status =
-                        Some("MAX_CHART_POINTS должен быть числом от 10 до 100000".to_string());
+                    state.settings_status = Some(
+                        state
+                            .settings
+                            .language
+                            .text(
+                                "MAX_CHART_POINTS must be a number from 10 to 100000",
+                                "MAX_CHART_POINTS должен быть числом от 10 до 100000",
+                            )
+                            .to_string(),
+                    );
                     Task::none()
                 }
             }
-            Message::SettingsOpenConfigRequested => App::open_config_file_task(state.settings.clone()),
+            Message::SettingsOpenConfigRequested => state.open_config_file_task(),
             Message::SettingsOpenConfigFinished(result) => {
                 match result {
                     Ok(()) => {
                         let path = config::config_path();
-                        state.settings_status = Some(format!("Открыт конфиг: {}", path.display()));
-                    }
-                    Err(e) => {
-                        state.settings_status = Some(e);
-                    }
-                }
-                Task::none()
-            }
-            Message::SaveSettingsFinished(result) => {
-                match result {
-                    Ok(()) => {
-                        let path = config::config_path();
-                        state.settings_status =
-                            Some(format!("Настройки сохранены: {}", path.display()));
+                        state.settings_status = Some(localized_format!(
+                            state.settings.language,
+                            "Configuration opened: {}",
+                            "Открыт конфиг: {}",
+                            path.display()
+                        ));
                     }
                     Err(e) => {
                         state.settings_status = Some(e);
@@ -859,7 +995,7 @@ impl App {
                 Task::none()
             }
             Message::TableAddFiles(table, row_index) => {
-                App::open_table_files_picker_task(table, row_index)
+                App::open_table_files_picker_task(table, row_index, state.settings.language)
             }
             Message::TableFilesSelected(table, row_index, files) => {
                 if let Some(rows) = state.table_rows.get_mut(&table) {
@@ -896,14 +1032,19 @@ impl App {
                 };
                 let path = PathBuf::from(path_string);
                 if !path.exists() {
-                    state.load_error = Some(format!("Файл не найден: {}", path.display()));
+                    state.load_error = Some(localized_format!(
+                        state.settings.language,
+                        "File not found: {}",
+                        "Файл не найден: {}",
+                        path.display()
+                    ));
                     return Task::none();
                 }
                 state.show_welcome = false;
                 state.active_sidebar = SidebarItem::GraphBuilder;
                 state.is_loading = true;
                 state.load_error = None;
-                App::start_parse(path)
+                App::start_parse(path, state.settings.language)
             }
             Message::SaveTableDataFinished(result) => {
                 if let Err(e) = result {
@@ -946,11 +1087,11 @@ impl App {
                 let email = state.profile_registration_email.trim();
                 let password = state.profile_registration_password.trim();
                 if name.is_empty() || email.is_empty() || password.is_empty() {
-                    state.profile_status = Some("Заполни имя, email и пароль".to_string());
+                    state.profile_status = Some(ProfileStatus::MissingRegistrationFields);
                     return Task::none();
                 }
                 if !email.contains('@') {
-                    state.profile_status = Some("Введите корректный email".to_string());
+                    state.profile_status = Some(ProfileStatus::InvalidEmail);
                     return Task::none();
                 }
                 state.profile_registered = true;
@@ -958,19 +1099,19 @@ impl App {
                 state.profile_name = name.to_string();
                 state.profile_email = email.to_string();
                 state.profile_registration_password.clear();
-                state.profile_bio = "Добавьте информацию о себе".to_string();
-                state.profile_status = Some("Профиль создан".to_string());
+                state.profile_bio.clear();
+                state.profile_status = Some(ProfileStatus::Created);
                 Task::none()
             }
             Message::ProfileLoginSubmitted => {
                 let email = state.profile_login_email.trim();
                 let password = state.profile_login_password.trim();
                 if email.is_empty() || password.is_empty() {
-                    state.profile_status = Some("Введите email и пароль".to_string());
+                    state.profile_status = Some(ProfileStatus::MissingCredentials);
                     return Task::none();
                 }
                 if !email.contains('@') {
-                    state.profile_status = Some("Введите корректный email".to_string());
+                    state.profile_status = Some(ProfileStatus::InvalidEmail);
                     return Task::none();
                 }
 
@@ -981,15 +1122,12 @@ impl App {
                         .split('@')
                         .next()
                         .filter(|value| !value.trim().is_empty())
-                        .unwrap_or("Пользователь")
+                        .unwrap_or(state.settings.language.text("User", "Пользователь"))
                         .to_string();
                 }
                 state.profile_email = email.to_string();
                 state.profile_login_password.clear();
-                if state.profile_bio.trim().is_empty() {
-                    state.profile_bio = "Добавьте информацию о себе".to_string();
-                }
-                state.profile_status = Some("Вход выполнен".to_string());
+                state.profile_status = Some(ProfileStatus::SignedIn);
                 Task::none()
             }
             Message::ProfileNameChanged(value) => {
@@ -1004,21 +1142,21 @@ impl App {
                 state.profile_bio = value;
                 Task::none()
             }
-            Message::ProfileAvatarPick => App::open_avatar_picker_task(),
+            Message::ProfileAvatarPick => App::open_avatar_picker_task(state.settings.language),
             Message::ProfileAvatarSelected(path) => {
                 state.profile_avatar_path = path.map(|p| p.to_string_lossy().to_string());
                 Task::none()
             }
             Message::ProfileSaveChanges => {
                 if state.profile_name.trim().is_empty() || state.profile_email.trim().is_empty() {
-                    state.profile_status = Some("Имя и email не могут быть пустыми".to_string());
+                    state.profile_status = Some(ProfileStatus::MissingProfileFields);
                     return Task::none();
                 }
                 if !state.profile_email.contains('@') {
-                    state.profile_status = Some("Введите корректный email".to_string());
+                    state.profile_status = Some(ProfileStatus::InvalidEmail);
                     return Task::none();
                 }
-                state.profile_status = Some("Изменения профиля сохранены".to_string());
+                state.profile_status = Some(ProfileStatus::Saved);
                 Task::none()
             }
             Message::EscapeToWelcome => {

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::data::MAX_CHART_POINTS;
+use crate::language::{localized_format, Language};
 
 pub const AVAILABLE_PALETTES: &[&str] = &["gruvbox", "onedark"];
 
@@ -18,6 +19,8 @@ pub fn normalize_palette(value: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub language: Language,
     pub palette: String,
     pub server_address: String,
     pub strict_table_file_binding: bool,
@@ -27,6 +30,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             palette: "gruvbox".to_string(),
             server_address: "http://127.0.0.1:8080".to_string(),
             strict_table_file_binding: false,
@@ -72,24 +76,50 @@ pub fn load_config() -> Result<AppConfig, String> {
         return Ok(AppConfig::default());
     }
     let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("Не удалось прочитать конфиг {}: {}", path.display(), e))?;
+        .map_err(|e| format!("Could not read {}: {}", path.display(), e))?;
     let parsed = toml::from_str::<AppConfig>(&raw)
-        .map_err(|e| format!("Некорректный формат конфига {}: {}", path.display(), e))?;
+        .map_err(|e| format!("Invalid configuration in {}: {}", path.display(), e))?;
     log::debug!("Loaded config from {}", path.display());
     Ok(parsed)
 }
 
 pub fn save_config(config: &AppConfig) -> Result<(), String> {
+    let language = config.language;
     let path = config_path();
     let Some(parent) = path.parent() else {
-        return Err(format!("Некорректный путь конфига: {}", path.display()));
+        return Err(localized_format!(
+            language,
+            "Invalid configuration path: {}",
+            "Некорректный путь конфига: {}",
+            path.display()
+        ));
     };
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Не удалось создать каталог {}: {}", parent.display(), e))?;
-    let raw = toml::to_string_pretty(config)
-        .map_err(|e| format!("Не удалось сериализовать конфиг: {}", e))?;
-    fs::write(&path, raw)
-        .map_err(|e| format!("Не удалось сохранить конфиг {}: {}", path.display(), e))?;
+    fs::create_dir_all(parent).map_err(|e| {
+        localized_format!(
+            language,
+            "Could not create directory {}: {}",
+            "Не удалось создать каталог {}: {}",
+            parent.display(),
+            e
+        )
+    })?;
+    let raw = toml::to_string_pretty(config).map_err(|e| {
+        localized_format!(
+            language,
+            "Could not serialize the configuration: {}",
+            "Не удалось сериализовать конфиг: {}",
+            e
+        )
+    })?;
+    fs::write(&path, raw).map_err(|e| {
+        localized_format!(
+            language,
+            "Could not save configuration {}: {}",
+            "Не удалось сохранить конфиг {}: {}",
+            path.display(),
+            e
+        )
+    })?;
     log::debug!("Saved config to {}", path.display());
     Ok(())
 }
@@ -112,6 +142,7 @@ mod tests {
     #[test]
     fn app_config_toml_roundtrip() {
         let cfg = AppConfig {
+            language: Language::Russian,
             palette: "onedark".to_string(),
             server_address: "http://localhost:9000".to_string(),
             strict_table_file_binding: true,
@@ -121,9 +152,24 @@ mod tests {
         let raw = toml::to_string_pretty(&cfg).expect("serialize config");
         let parsed: AppConfig = toml::from_str(&raw).expect("deserialize config");
 
+        assert_eq!(parsed.language, Language::Russian);
         assert_eq!(parsed.palette, "onedark");
         assert_eq!(parsed.server_address, "http://localhost:9000");
         assert!(parsed.strict_table_file_binding);
         assert_eq!(parsed.max_chart_points, 12345);
+    }
+
+    #[test]
+    fn config_without_language_defaults_to_english() {
+        let raw = r#"
+            palette = "onedark"
+            server_address = "http://localhost:9000"
+            strict_table_file_binding = true
+            max_chart_points = 12345
+        "#;
+        let config: AppConfig = toml::from_str(raw).expect("load existing config");
+        assert_eq!(config.language, Language::English);
+        assert_eq!(config.palette, "onedark");
+        assert_eq!(config.max_chart_points, 12345);
     }
 }

@@ -7,6 +7,7 @@ mod app;
 mod chart;
 mod config;
 mod data;
+mod language;
 mod parser;
 mod table;
 mod ui;
@@ -18,7 +19,15 @@ fn main() -> iced::Result {
     log::info!("Starting Rokku");
 
     iced::application(
-        "Rokku - ArduPilot Log Viewer",
+        |app: &app::App| {
+            app.settings
+                .language
+                .text(
+                    "Rokku - Flight Log Viewer",
+                    "Rokku — Просмотрщик логов полётов",
+                )
+                .to_string()
+        },
         app::App::update,
         app::App::view,
     )
