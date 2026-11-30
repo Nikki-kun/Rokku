@@ -34,16 +34,21 @@ pub(super) fn dashboard(app: &App) -> Element<'_, Message> {
     responsive(move |size| {
         let viewport_width = (size.width - CHARTS_SCROLL_RIGHT_PADDING).max(0.0);
         let width = ChartLayout::dashboard_width(&app.chart_layout, viewport_width);
-        let charts =
-            Column::with_children(app.chart_layout.iter().enumerate().map(|(row, node)| {
-                let path = SplitPath {
-                    row,
-                    sides: Vec::new(),
-                };
-                layout_node(app, node, &values, width, &path)
-            }))
-            .spacing(CHART_SPACING)
-            .width(width);
+        let detach_row = app
+            .chart_drag
+            .as_deref()
+            .and_then(|field| ChartLayout::group_row(&app.chart_layout, field));
+        let mut charts = Column::new().spacing(CHART_SPACING).width(width);
+        for (row, node) in app.chart_layout.iter().enumerate() {
+            let path = SplitPath {
+                row,
+                sides: Vec::new(),
+            };
+            charts = charts.push(layout_node(app, node, &values, width, &path));
+            if detach_row == Some(row) {
+                charts = charts.push(detach_drop_zone(app));
+            }
+        }
         Scrollable::new(Container::new(charts).padding(iced::Padding {
             right: CHARTS_SCROLL_RIGHT_PADDING,
             bottom: if width > viewport_width {
@@ -64,6 +69,26 @@ pub(super) fn dashboard(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+fn detach_drop_zone(app: &App) -> Element<'_, Message> {
+    let label = app.settings.language.text(
+        "Drop here to move to a separate row",
+        "Отпустите здесь, чтобы вынести в отдельную строку",
+    );
+    mouse_area(
+        Container::new(text(label).size(13))
+            .center_x(Length::Fill)
+            .padding([12, 8])
+            .style(|theme: &Theme| {
+                let mut style = chart_card_container(theme);
+                style.border.color = theme.extended_palette().primary.strong.color;
+                style
+            }),
+    )
+    .interaction(mouse::Interaction::Grabbing)
+    .on_release(Message::ChartDroppedIntoOwnRow)
+    .into()
+}
+
 fn layout_node<'a>(
     app: &'a App,
     node: &'a ChartLayout,
@@ -72,7 +97,7 @@ fn layout_node<'a>(
     path: &SplitPath,
 ) -> Element<'a, Message> {
     match node {
-        ChartLayout::Chart(field) => dashboard_card(app, field, values),
+        ChartLayout::Chart(field) => dashboard_card(app, field, values, !path.sides.is_empty()),
         ChartLayout::Split { left, right, ratio } => {
             let bounds = SplitBounds::new(width, left, right);
             let resize = app
@@ -213,6 +238,7 @@ fn dashboard_card<'a>(
     app: &'a App,
     field: &'a str,
     values: &[(&'a str, Option<f64>)],
+    grouped: bool,
 ) -> Element<'a, Message> {
     let dragging = app.chart_drag.is_some();
     let chart_interaction_locked = dragging || app.chart_resize.is_some();
@@ -243,10 +269,17 @@ fn dashboard_card<'a>(
                 .interaction(mouse::Interaction::Grab)
                 .on_press(Message::ChartDragStart(field.to_owned())),
             Container::new(
-                text(app.settings.language.text(
-                    "Drag onto another card to place them side by side",
-                    "Перетащите на другую карточку, чтобы поставить их рядом",
-                ))
+                text(if grouped {
+                    app.settings.language.text(
+                        "Drag onto another card or to the area below the group",
+                        "Перетащите на другую карточку или в область под группой",
+                    )
+                } else {
+                    app.settings.language.text(
+                        "Drag onto another card to place them side by side",
+                        "Перетащите на другую карточку, чтобы поставить их рядом",
+                    )
+                })
                 .size(12),
             )
             .padding(6)

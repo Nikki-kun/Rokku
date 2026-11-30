@@ -99,6 +99,21 @@ pub enum ChartLayout {
 }
 
 impl ChartLayout {
+    pub fn group_row(rows: &[Self], field: &str) -> Option<usize> {
+        rows.iter()
+            .position(|row| matches!(row, Self::Split { .. }) && row.contains(field))
+    }
+
+    pub fn detach(rows: &mut Vec<Self>, field: &str) -> bool {
+        let Some(index) = Self::group_row(rows, field) else {
+            return false;
+        };
+
+        Self::remove(rows, field);
+        rows.insert(index + 1, Self::Chart(field.to_owned()));
+        true
+    }
+
     pub fn move_next_to(rows: &mut Vec<Self>, source: &str, target: &str) -> bool {
         if source == target
             || !rows.iter().any(|row| row.contains(source))

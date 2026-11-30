@@ -70,6 +70,7 @@ pub enum Message {
     ChartDragEntered(String),
     ChartDragLeft(String),
     ChartDroppedOn(String),
+    ChartDroppedIntoOwnRow,
     ChartResizeStarted {
         path: SplitPath,
         bounds: SplitBounds,
@@ -992,6 +993,16 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ChartDroppedIntoOwnRow => {
+                let Some(source) = state.chart_drag.take() else {
+                    return Task::none();
+                };
+                state.cancel_chart_interaction();
+                if ChartLayout::detach(&mut state.chart_layout, &source) {
+                    return state.refresh_charts();
+                }
+                Task::none()
+            }
             Message::ChartResizeStarted {
                 path,
                 bounds,
@@ -1640,6 +1651,25 @@ mod tests {
         );
         assert!(app.chart_query("B").unwrap().limit < full_width_query.limit);
         assert_eq!(app.cursor_time, Some(37.5));
+
+        let _ = App::update(&mut app, Message::ChartDragStart("B".into()));
+        let _ = App::update(&mut app, Message::ChartDroppedIntoOwnRow);
+        assert_eq!(
+            app.chart_layout,
+            vec![split(chart("A"), chart("C")), chart("B"), chart("D")]
+        );
+        assert_eq!(app.chart_query("B"), Some(full_width_query));
+        assert_eq!(app.cursor_time, Some(37.5));
+        assert_eq!(app.active_charts, ["A", "B", "C", "D"]);
+        assert!(app.chart_drag.is_none());
+
+        let _ = App::update(&mut app, Message::ChartDroppedIntoOwnRow);
+        let _ = App::update(&mut app, Message::ChartDragStart("B".into()));
+        let _ = App::update(&mut app, Message::ChartDroppedIntoOwnRow);
+        assert_eq!(
+            app.chart_layout,
+            vec![split(chart("A"), chart("C")), chart("B"), chart("D")]
+        );
 
         move_chart(&mut app, "B", "D");
         assert_eq!(
