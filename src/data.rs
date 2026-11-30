@@ -14,6 +14,7 @@ pub struct ParsedLog {
     pub(crate) parameters: Vec<String>,
     pub(crate) parameter_groups: Vec<ParamGroup>,
     pub(crate) info_entries: Vec<LogInfoEntry>,
+    pub(crate) flight_mode_changes: Vec<FlightModeChange>,
     pub(crate) image_recording: Option<Arc<ImageRecording>>,
 }
 
@@ -24,6 +25,13 @@ impl ParsedLog {
 }
 
 pub type Sample = (u64, f64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlightModeChange {
+    /// Nanoseconds relative to the same origin as the telemetry series.
+    pub time_ns: u64,
+    pub label: String,
+}
 
 /// A recording's series are addressed within that recording. Queries use nanoseconds
 /// relative to its origin, and may include an adjacent sample on either side for plotting.
@@ -36,6 +44,9 @@ pub trait LogSource: Send + Sync {
     fn parameters(&self) -> &[String];
     fn parameter_groups(&self) -> &[ParamGroup];
     fn info_entries(&self) -> &[LogInfoEntry];
+    fn flight_mode_changes(&self) -> &[FlightModeChange] {
+        &[]
+    }
     fn series_end_ns(&self, field: &str) -> Option<u64>;
     fn query_series(
         &self,
@@ -67,6 +78,10 @@ impl LogSource for ParsedLog {
 
     fn info_entries(&self) -> &[LogInfoEntry] {
         &self.info_entries
+    }
+
+    fn flight_mode_changes(&self) -> &[FlightModeChange] {
+        &self.flight_mode_changes
     }
 
     fn series_end_ns(&self, field: &str) -> Option<u64> {
@@ -266,6 +281,7 @@ mod tests {
             parameters,
             parameter_groups,
             info_entries: Vec::new(),
+            flight_mode_changes: Vec::new(),
             image_recording: None,
         }
     }

@@ -1,3 +1,4 @@
+mod flight_modes;
 mod pipeline;
 mod rosbag;
 mod ulog;

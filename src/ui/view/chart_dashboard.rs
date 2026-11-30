@@ -308,11 +308,17 @@ fn dashboard_card<'a>(
         content = content.push(image_panel::frame(app, track, PLOT_HEIGHT));
     } else if let Some(query) = app.chart_query(field) {
         let (points, error) = app.chart_display(field, query);
+        let flight_modes = app
+            .records
+            .as_deref()
+            .filter(|_| app.settings.show_flight_mode_markers)
+            .map_or(&[][..], |source| source.flight_mode_changes());
         let cursor = app.cursor_time.unwrap_or(0.0);
         let values = values.to_vec();
         let plot = responsive(move |size| {
             let chart = ChartWidget::new(LogChart::new(
                 points.cloned().unwrap_or_default(),
+                flight_modes,
                 index.unwrap_or_default(),
                 app.cursor_time,
                 query.range,

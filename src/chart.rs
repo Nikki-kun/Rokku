@@ -1,9 +1,11 @@
+use plotters::coord::types::RangedCoordf64;
 use plotters::element::DashedPathElement;
 use plotters::prelude::*;
+use plotters::style::text_anchor::{HPos, Pos, VPos};
 use plotters::style::Color;
 use plotters_backend::DrawingBackend;
 use plotters_iced::Chart;
-use rokku::data::filter_series_to_range;
+use rokku::data::{filter_series_to_range, FlightModeChange};
 
 use crate::app::{ChartPoints, Message};
 
@@ -39,18 +41,22 @@ pub fn format_axis_value(v: f64) -> String {
 
 // Gruvbox bright_yellow
 const CURSOR_LINE_COLOR: RGBColor = RGBColor(0xfa, 0xbd, 0x2f);
+const FLIGHT_MODE_COLOR: RGBColor = RGBColor(0x81, 0xd0, 0xd6);
+const FLIGHT_MODE_LABEL_ROWS: usize = 5;
 
-pub struct LogChart {
+pub struct LogChart<'a> {
     data: ChartPoints,
+    flight_modes: &'a [FlightModeChange],
     color_idx: usize,
     cursor_time: Option<f64>,
     x_range: (f64, f64),
     width: f32,
 }
 
-impl LogChart {
+impl<'a> LogChart<'a> {
     pub fn new(
         data: ChartPoints,
+        flight_modes: &'a [FlightModeChange],
         color_idx: usize,
         cursor_time: Option<f64>,
         x_range: (f64, f64),
@@ -58,15 +64,90 @@ impl LogChart {
     ) -> Self {
         Self {
             data,
+            flight_modes,
             color_idx: color_idx % CHART_COLORS.len(),
             cursor_time,
             x_range,
             width,
         }
     }
+
+    fn draw_flight_mode_markers<DB: DrawingBackend>(
+        &self,
+        area: &DrawingArea<DB, Cartesian2d<RangedCoordf64, RangedCoordf64>>,
+        y: f64,
+    ) {
+        let (min_ts, max_ts) = self.x_range;
+        let time_ms = |change: &FlightModeChange| change.time_ns as f64 / 1_000_000.0;
+        let first = self
+            .flight_modes
+            .partition_point(|change| time_ms(change) < min_ts);
+        let end = self
+            .flight_modes
+            .partition_point(|change| time_ms(change) <= max_ts);
+        let flight_modes = &self.flight_modes[first..end];
+        if flight_modes.is_empty() {
+            return;
+        }
+
+        let plot = area.strip_coord_spec();
+        let (width, height) = plot.dim_in_pixel();
+        let (width, height) = (width as i32, height as i32);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+
+        let left = area.get_base_pixel().0;
+        let mode_positions: Vec<_> = flight_modes
+            .iter()
+            .map(|change| {
+                let (x, _) = area.map_coordinate(&(time_ms(change), y));
+                ((x - left).clamp(0, width - 1), change.label.as_str())
+            })
+            .collect();
+
+        for &(x, _) in &mode_positions {
+            plot.draw(&DashedPathElement::new(
+                [(x, 0), (x, height - 1)],
+                5,
+                3,
+                FLIGHT_MODE_COLOR.mix(0.65).stroke_width(1),
+            ))
+            .expect("draw flight mode marker");
+        }
+
+        let label_style = ("sans-serif", 12)
+            .into_font()
+            .color(&FLIGHT_MODE_COLOR)
+            .pos(Pos::new(HPos::Left, VPos::Top));
+        let mut row_ends = [0; FLIGHT_MODE_LABEL_ROWS];
+        for &(x, label) in &mode_positions {
+            let (label_width, _) = plot
+                .estimate_text_size(label, &label_style)
+                .expect("measure flight mode label");
+            let label_width = label_width as i32;
+            if label_width + 6 > width {
+                continue;
+            }
+            let label_x = (x + 4).clamp(3, width - label_width - 3);
+            if let Some((row, end)) = row_ends
+                .iter_mut()
+                .enumerate()
+                .find(|(_, end)| **end <= label_x)
+            {
+                *end = label_x + label_width + 6;
+                plot.draw(&Text::new(
+                    label,
+                    (label_x, 3 + 15 * row as i32),
+                    &label_style,
+                ))
+                .expect("draw flight mode label");
+            }
+        }
+    }
 }
 
-impl Chart<Message> for LogChart {
+impl Chart<Message> for LogChart<'_> {
     type State = ();
 
     fn build_chart<DB: DrawingBackend>(
@@ -132,6 +213,8 @@ impl Chart<Message> for LogChart {
                     .expect("draw area");
             }
         }
+
+        self.draw_flight_mode_markers(chart.plotting_area(), max_val);
 
         if let Some(ct) = self.cursor_time {
             if ct >= min_ts && ct <= max_ts {
