@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub server_address: String,
     pub strict_table_file_binding: bool,
     pub max_chart_points: usize,
+    #[serde(default = "default_show_flight_mode_markers")]
+    pub show_flight_mode_markers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_profile: Option<LocalProfile>,
 }
@@ -45,9 +47,14 @@ impl Default for AppConfig {
             server_address: "http://127.0.0.1:8080".to_string(),
             strict_table_file_binding: false,
             max_chart_points: MAX_CHART_POINTS,
+            show_flight_mode_markers: default_show_flight_mode_markers(),
             local_profile: None,
         }
     }
+}
+
+fn default_show_flight_mode_markers() -> bool {
+    true
 }
 
 pub fn config_path() -> PathBuf {
@@ -159,6 +166,7 @@ mod tests {
             server_address: "http://localhost:9000".to_string(),
             strict_table_file_binding: true,
             max_chart_points: 12345,
+            show_flight_mode_markers: false,
             local_profile: Some(LocalProfile {
                 name: "Operator".into(),
                 email: "operator@example.org".into(),
@@ -175,6 +183,7 @@ mod tests {
         assert_eq!(parsed.server_address, "http://localhost:9000");
         assert!(parsed.strict_table_file_binding);
         assert_eq!(parsed.max_chart_points, 12345);
+        assert!(!parsed.show_flight_mode_markers);
         let profile = parsed.local_profile.unwrap();
         assert_eq!(profile.name, "Operator");
         assert_eq!(profile.email, "operator@example.org");
@@ -193,6 +202,7 @@ mod tests {
         assert_eq!(config.language, Language::English);
         assert_eq!(config.palette, "onedark");
         assert_eq!(config.max_chart_points, 12345);
+        assert!(config.show_flight_mode_markers);
         assert!(config.local_profile.is_none());
     }
 }

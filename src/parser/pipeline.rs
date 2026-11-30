@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use crate::data::{is_timestamp_field, LogInfoEntry, LogInfoKind, ParamGroup, ParsedLog};
 
-use super::{rosbag, ulog};
+use super::{flight_modes, rosbag, ulog};
 use flightlog_core::{Log, ReadOptions};
 
 pub(super) fn finish_parsed_log(
@@ -56,6 +56,7 @@ pub(super) fn finish_parsed_log(
         parameters,
         parameter_groups,
         info_entries,
+        flight_mode_changes: Vec::new(),
         image_recording: None,
     }
 }
@@ -186,12 +187,17 @@ pub fn parse_log(path: &Path) -> Result<ParsedLog> {
         }
     }
 
-    Ok(finish_parsed_log(series, info_entries))
+    let mut parsed = finish_parsed_log(series, info_entries);
+    if let Some((origin_ns, _)) = parsed.source_time_range {
+        parsed.flight_mode_changes = flight_modes::ardupilot_changes(&log, origin_ns);
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::LogSource;
 
     #[test]
     fn test_parse_log_nonexistent() {
@@ -231,12 +237,48 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         // Format records appear at zero on the DataFlash chart timeline.
-        assert_eq!(crate::data::LogSource::origin_ns(&parsed), Some(0));
-        assert_eq!(crate::data::LogSource::duration_ns(&parsed), Some(2_000_000_000));
+        assert_eq!(parsed.origin_ns(), Some(0));
+        assert_eq!(parsed.duration_ns(), Some(2_000_000_000));
         let lat = &parsed.series["GPS.Lat"];
         assert_eq!(lat.len(), 2);
         assert!((lat[0].1 - 40.712776).abs() < 1e-9);
         assert_eq!(lat[1].0, 2_000_000_000);
         assert!((parsed.series["GPS.Alt"][1].1 - 12.40).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dataflash_mode_markers_use_vehicle_build_and_mode_timestamp() {
+        let mut bytes = fmt(0x80, 89, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns");
+        bytes.extend(fmt(201, 12, "VER", "QB", "TimeUS,BU"));
+        bytes.extend(fmt(202, 14, "MODE", "QMBB", "TimeUS,Mode,ModeNum,Rsn"));
+        bytes.extend([0xA3, 0x95, 201]);
+        bytes.extend(500_000u64.to_le_bytes());
+        bytes.push(3); // Plane
+        for (time_us, mode) in [
+            (1_000_000u64, 0),
+            (2_000_000, 0),
+            (3_000_000, 2),
+            (4_000_000, 42),
+        ] {
+            bytes.extend([0xA3, 0x95, 202]);
+            bytes.extend(time_us.to_le_bytes());
+            bytes.extend([mode, mode, 1]);
+        }
+        let file = tempfile::Builder::new().suffix(".bin").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let log = parse_log(file.path()).unwrap();
+        let changes: Vec<_> = log
+            .flight_mode_changes()
+            .iter()
+            .map(|change| (change.time_ns, change.label.as_str()))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (1_000_000_000, "Manual"),
+                (3_000_000_000, "Stabilize"),
+                (4_000_000_000, "Mode 42")
+            ]
+        );
     }
 }

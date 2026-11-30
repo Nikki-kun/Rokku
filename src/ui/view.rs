@@ -886,6 +886,15 @@ pub fn settings_view(app: &App) -> Element<'_, Message> {
         )
         .on_toggle(Message::SettingsStrictTableFileBindingChanged),
         Space::with_height(10),
+        checkbox(
+            app.settings.language.text(
+                "Show flight mode markers on charts",
+                "Показывать отметки режимов полёта на графиках"
+            ),
+            app.settings.show_flight_mode_markers
+        )
+        .on_toggle(Message::SettingsShowFlightModeMarkersChanged),
+        Space::with_height(10),
         text("MAX_CHART_POINTS (10..100000)")
             .size(13)
             .style(|theme| themed_text(theme, TEXT_PRIMARY)),

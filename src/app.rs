@@ -102,6 +102,7 @@ pub enum Message {
     SettingsSaved(Result<(), String>),
     SettingsStrictTableFileBindingChanged(bool),
     SettingsMaxChartPointsChanged(String),
+    SettingsShowFlightModeMarkersChanged(bool),
     SettingsOpenConfigRequested,
     SettingsOpenConfigFinished(Result<(), String>),
     TableSelected(TableId),
@@ -1237,6 +1238,10 @@ impl App {
             Message::SettingsSaved(result) => state.settings_saved(result),
             Message::SettingsStrictTableFileBindingChanged(value) => {
                 state.settings.strict_table_file_binding = value;
+                state.save_settings()
+            }
+            Message::SettingsShowFlightModeMarkersChanged(value) => {
+                state.settings.show_flight_mode_markers = value;
                 state.save_settings()
             }
             Message::SettingsMaxChartPointsChanged(value) => {
