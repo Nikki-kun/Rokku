@@ -15,11 +15,11 @@ Rokku is a desktop viewer for ArduPilot, PX4, and ROS 2 logs. Plot telemetry, co
 
 ### ROS 2 bag with synchronized video
 
-![Rokku displaying a ROS 2 signal above the image and modified_image video cards, with playback controls at the bottom](docs/images/ros2-bag-dashboard.png)
+![Rokku displaying two synchronized ROS 2 video cards above a contour chart, with playback controls at the bottom](docs/images/ros2-bag-dashboard.png)
 
 ### PX4 ULog charts
 
-![Rokku displaying three PX4 telemetry charts with a shared time cursor across different zoom levels](docs/images/px4-ulog-dashboard.png)
+![Rokku displaying three PX4 telemetry charts with a shared time cursor and flight mode markers](docs/images/px4-ulog-dashboard.png)
 
 ## Requirements
 
