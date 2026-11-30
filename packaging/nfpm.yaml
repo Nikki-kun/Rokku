@@ -1,4 +1,4 @@
-name: rokku
+name: Rokku
 arch: ${PACKAGE_ARCH}
 platform: linux
 version: ${PACKAGE_VERSION}
