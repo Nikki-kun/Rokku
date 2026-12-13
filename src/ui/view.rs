@@ -9,7 +9,7 @@ use iced::{
 use iced_fonts::{nerd::Nerd, NERD_FONT};
 
 use crate::app::{table_schema, App, Message, SidebarItem, TableColumnType, TableId};
-use crate::table::TableOption;
+use crate::table::{TableOption, TableRow};
 use crate::ui::{
     chart_card_container, chart_remove_button, nav_icon_button, param_add_button,
     param_add_disabled, param_icon_button, params_panel_container, themed_container, themed_text,
@@ -20,6 +20,7 @@ use rokku::data::LogInfoKind;
 mod chart_dashboard;
 mod image_panel;
 mod state_views;
+mod table_filters;
 mod timeline;
 
 pub use state_views::{graph_builder_empty_view, loading_view, welcome_view};
@@ -1220,11 +1221,32 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
     }
 
     let active_schema = table_schema(app.active_table);
-    let active_rows = app
-        .table_rows
-        .get(&app.active_table)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let total = app.table_rows.get(&app.active_table).map_or(0, Vec::len);
+    let visible_rows = app.visible_table_rows(app.active_table);
+    let language = app.settings.language;
+    let filtered = app.table_filters.contains_key(&app.active_table);
+    let count = if filtered {
+        localized_format!(
+            language,
+            "Showing {} of {}",
+            "Показано {} из {}",
+            visible_rows.len(),
+            total
+        )
+    } else {
+        localized_format!(
+            language,
+            "{}: {} records",
+            "{}: {} записей",
+            active_schema.label(language),
+            total
+        )
+    };
+    let filter_button_label = if filtered {
+        language.text("Filters •", "Фильтры •")
+    } else {
+        language.text("Filters", "Фильтры")
+    };
 
     let mut table_switcher = row![].spacing(8).align_y(Alignment::Center);
     for table in [TableId::Flights, TableId::Missions, TableId::Drones] {
@@ -1248,25 +1270,26 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    let editable_table = responsive(move |size| editable_table(app, size.width));
-    let content = column![
+    let editable_table = responsive(move |size| editable_table(app, size.width, &visible_rows));
+    let mut content = column![
         text(app.settings.language.text("Tables", "Таблицы"))
             .size(24)
             .style(|theme| themed_text(theme, ACCENT_COLOR)),
-        text(localized_format!(
-            app.settings.language,
-            "{}: {} records",
-            "{}: {} записей",
-            active_schema.label(app.settings.language),
-            active_rows.len()
-        ))
-        .size(13)
-        .style(|theme| themed_text(theme, TEXT_MUTED)),
+        text(count)
+            .size(13)
+            .style(|theme| themed_text(theme, TEXT_MUTED)),
         table_storage_status(app),
         Space::with_height(8),
         row![
             table_switcher,
             Space::with_width(Length::Fill),
+            button(filter_button_label)
+                .on_press(Message::TableFiltersToggled)
+                .style(if filtered || app.table_filter_draft.is_some() {
+                    button::primary
+                } else {
+                    button::secondary
+                }),
             button(app.settings.language.text("Add record", "Добавить запись"))
                 .on_press_maybe(
                     app.table_read_error
@@ -1275,14 +1298,21 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
                 )
                 .style(button::secondary),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
-        Space::with_height(12),
-        editable_table,
-    ]
-    .spacing(4)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(24);
+    ];
+    if let Some(draft) = &app.table_filter_draft {
+        content = content
+            .push(Space::with_height(4))
+            .push(table_filters::panel(app, draft));
+    }
+    let content = content
+        .push(Space::with_height(12))
+        .push(editable_table)
+        .spacing(4)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24);
 
     row![
         persistent_sidebar(app),
@@ -1299,7 +1329,11 @@ pub fn table_view(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
+fn editable_table<'a>(
+    app: &'a App,
+    viewport_width: f32,
+    display_rows: &[&'a TableRow],
+) -> Element<'a, Message> {
     const INDEX_WIDTH: f32 = 54.0;
     const ACTION_WIDTH: f32 = 150.0;
     const ROW_PADDING: f32 = 10.0;
@@ -1307,11 +1341,6 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
     const END_SPACER_WIDTH: f32 = 1.0;
 
     let schema = table_schema(app.active_table);
-    let active_rows = app
-        .table_rows
-        .get(&app.active_table)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     let sort = app.table_sorts.get(&schema.id);
     let base_cell_width = |column_type| match column_type {
         TableColumnType::Number => 130.0,
@@ -1400,26 +1429,29 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
         })
         .collect();
     let mut table_rows = keyed::Column::new().spacing(8);
-    if active_rows.is_empty() {
+    if display_rows.is_empty() {
+        let empty_label = if app.table_filters.contains_key(&schema.id) {
+            app.settings.language.text(
+                "No records match the filters.",
+                "Нет записей, соответствующих фильтрам.",
+            )
+        } else {
+            app.settings.language.text(
+                "The table is empty. Click \"Add record\".",
+                "Таблица пустая. Нажми \"Добавить запись\".",
+            )
+        };
         table_rows = table_rows.push(
             (schema.id, None),
             Container::new(
-                text(app.settings.language.text(
-                    "The table is empty. Click \"Add record\".",
-                    "Таблица пустая. Нажми \"Добавить запись\".",
-                ))
-                .size(13)
-                .style(|theme| themed_text(theme, TEXT_MUTED)),
+                text(empty_label)
+                    .size(13)
+                    .style(|theme| themed_text(theme, TEXT_MUTED)),
             )
             .padding([10, 0]),
         );
     } else {
-        // Keep the displayed order while users edit a row.
-        let mut display_rows: Vec<_> = active_rows.iter().collect();
-        if let Some(sort) = sort {
-            display_rows.sort_by_key(|row| sort.position(row.id));
-        }
-        for (row_index, row_data) in display_rows.into_iter().enumerate() {
+        for (row_index, row_data) in display_rows.iter().enumerate() {
             let row_id = row_data.id;
             let mut data_row = row![Container::new(
                 text((row_index + 1).to_string())

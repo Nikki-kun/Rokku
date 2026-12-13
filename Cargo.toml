@@ -1,6 +1,6 @@
 [package]
 name = "rokku"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.95"
 
@@ -12,13 +12,14 @@ required-features = ["desktop"]
 [features]
 default = ["desktop"]
 desktop = [
-    "dep:env_logger", "dep:getrandom", "dep:iced", "dep:iced_fonts",
+    "dep:chrono", "dep:env_logger", "dep:getrandom", "dep:iced", "dep:iced_fonts",
     "dep:plotters", "dep:plotters-backend", "dep:plotters-iced",
     "dep:rfd", "dep:serde_json", "dep:tokio", "dep:toml",
 ]
 
 [dependencies]
 anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 getrandom = { version = "0.3", optional = true }
 ulog-rs = "0.0.4"
 env_logger = { version = "0.11", optional = true }

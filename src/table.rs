@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub type TableRows = HashMap<TableId, Vec<TableRow>>;
@@ -49,6 +50,133 @@ pub struct TableRow {
     pub cells: HashMap<String, String>,
     #[serde(default, deserialize_with = "read_attachments")]
     pub files: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableFilters {
+    pub query: String,
+    pub selections: HashMap<&'static str, String>,
+    pub date_column: String,
+    pub date_from: String,
+    pub date_to: String,
+}
+
+impl Default for TableFilters {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            selections: HashMap::new(),
+            date_column: "testDate".into(),
+            date_from: String::new(),
+            date_to: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DateRangeError {
+    InvalidDate,
+    Reversed,
+}
+
+impl DateRangeError {
+    pub fn label(&self, language: Language) -> &'static str {
+        match self {
+            Self::InvalidDate => language.text(
+                "Enter a valid date in YYYY-MM-DD format.",
+                "Введите корректную дату в формате ГГГГ-ММ-ДД.",
+            ),
+            Self::Reversed => language.text(
+                "The start date must be on or before the end date.",
+                "Начальная дата должна быть не позже конечной.",
+            ),
+        }
+    }
+}
+
+impl TableFilters {
+    pub fn date_range(&self) -> Result<(Option<NaiveDate>, Option<NaiveDate>), DateRangeError> {
+        let parse = |value: &str| {
+            if value.trim().is_empty() {
+                Ok(None)
+            } else {
+                parse_date(value)
+                    .map(Some)
+                    .ok_or(DateRangeError::InvalidDate)
+            }
+        };
+        let from = parse(&self.date_from)?;
+        let to = parse(&self.date_to)?;
+        if matches!((from, to), (Some(from), Some(to)) if from > to) {
+            return Err(DateRangeError::Reversed);
+        }
+        Ok((from, to))
+    }
+
+    pub fn matching_rows<'a>(
+        &self,
+        tables: &'a TableRows,
+        table: TableId,
+        language: Language,
+    ) -> Vec<&'a TableRow> {
+        let query = self.query.trim().to_lowercase();
+        let columns = table_schema(table).columns;
+        let search_labels: HashMap<_, _> = columns
+            .iter()
+            .filter(|column| !query.is_empty() && column.column_type == TableColumnType::Select)
+            .map(|column| {
+                let labels: HashMap<_, _> = column
+                    .choices(tables, language)
+                    .into_iter()
+                    .map(|choice| (choice.value, choice.label))
+                    .collect();
+                (column.name, labels)
+            })
+            .collect();
+        let Ok((from, to)) = self.date_range() else {
+            return Vec::new();
+        };
+
+        tables
+            .get(&table)
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                self.selections
+                    .iter()
+                    .all(|(column, value)| row.cells.get(*column) == Some(value))
+            })
+            .filter(|row| {
+                (from.is_none() && to.is_none())
+                    || row
+                        .cells
+                        .get(&self.date_column)
+                        .and_then(|value| parse_date(value))
+                        .is_some_and(|date| {
+                            from.is_none_or(|from| date >= from) && to.is_none_or(|to| date <= to)
+                        })
+            })
+            .filter(|row| {
+                query.is_empty()
+                    || columns.iter().any(|column| {
+                        row.cells.get(column.name).is_some_and(|value| {
+                            let label = search_labels
+                                .get(column.name)
+                                .and_then(|labels| labels.get(value))
+                                .map(String::as_str)
+                                .unwrap_or_else(|| column.fallback_label(value, language));
+                            label.to_lowercase().contains(&query)
+                        })
+                    })
+            })
+            .collect()
+    }
+}
+
+fn parse_date(value: &str) -> Option<NaiveDate> {
+    let value = value.trim();
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    (value.len() == 10 && date.format("%Y-%m-%d").to_string() == value).then_some(date)
 }
 
 #[derive(Debug)]
@@ -609,6 +737,22 @@ pub fn table_schema(table: TableId) -> &'static TableSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_filter_validates_calendar_dates_and_accepts_open_bounds() {
+        let mut filters = TableFilters {
+            date_from: "2025-02-29".into(),
+            ..TableFilters::default()
+        };
+        assert_eq!(filters.date_range(), Err(DateRangeError::InvalidDate));
+        filters.date_from = "2024-02-29".into();
+        assert_eq!(
+            filters.date_range(),
+            Ok((NaiveDate::from_ymd_opt(2024, 2, 29), None))
+        );
+        filters.date_to = "2024-02-28".into();
+        assert_eq!(filters.date_range(), Err(DateRangeError::Reversed));
+    }
 
     #[test]
     fn sorting_uses_numeric_values_and_leaves_blanks_last() {

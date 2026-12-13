@@ -10,7 +10,7 @@ use iced::{event, keyboard, mouse, window, Subscription, Task};
 use crate::chart_layout::{ChartLayout, ChartResize, SplitBounds, SplitPath, CHART_CARD_PADDING};
 use crate::config::{self, AppConfig, LocalProfile};
 use crate::language::{localized_format, Language};
-use crate::table::{self, Attachment, RecordId, TableRows, TableSort};
+use crate::table::{self, Attachment, RecordId, TableFilters, TableRows, TableSort};
 pub use crate::table::{table_schema, TableColumnType, TableFileManagerTarget, TableId, TableRow};
 use crate::ui::{
     charts_view, graph_builder_empty_view, loading_view, profile_view, settings_view, welcome_view,
@@ -107,6 +107,10 @@ pub enum Message {
     SettingsOpenConfigFinished(Result<(), String>),
     TableSelected(TableId),
     TableSortRequested(TableId, &'static str),
+    TableFiltersToggled,
+    TableFilterChanged(TableFilterChange),
+    TableFiltersApplied,
+    TableFiltersReset,
     TableAddRow(TableId),
     TableRemoveRow(TableId, RecordId),
     TableCellChanged {
@@ -223,6 +227,8 @@ pub struct App {
     pub active_table: TableId,
     pub table_rows: TableRows,
     pub table_sorts: HashMap<TableId, TableSort>,
+    pub table_filters: HashMap<TableId, TableFilters>,
+    pub table_filter_draft: Option<TableFilters>,
     pub table_read_error: Option<String>,
     pub table_save_error: Option<String>,
     table_dirty: bool,
@@ -236,7 +242,27 @@ pub struct App {
     pub profile_status: Option<ProfileStatus>,
 }
 
+#[derive(Debug, Clone)]
+pub enum TableFilterChange {
+    Query(String),
+    Selection(&'static str, String),
+    DateColumn(String),
+    DateFrom(String),
+    DateTo(String),
+}
+
 impl App {
+    pub fn visible_table_rows(&self, table: TableId) -> Vec<&TableRow> {
+        let mut rows: Vec<_> = match self.table_filters.get(&table) {
+            Some(filters) => filters.matching_rows(&self.table_rows, table, self.settings.language),
+            None => self.table_rows.get(&table).into_iter().flatten().collect(),
+        };
+        if let Some(sort) = self.table_sorts.get(&table) {
+            rows.sort_by_key(|row| sort.position(row.id));
+        }
+        rows
+    }
+
     fn table_data_path() -> PathBuf {
         if let Some(parent) = config::config_path().parent() {
             parent.join("tables.json")
@@ -649,6 +675,8 @@ impl App {
             active_table: TableId::Flights,
             table_rows,
             table_sorts: HashMap::new(),
+            table_filters: HashMap::new(),
+            table_filter_draft: None,
             table_read_error,
             table_save_error: None,
             table_dirty,
@@ -1287,6 +1315,10 @@ impl App {
                 Task::none()
             }
             Message::TableSelected(table) => {
+                if state.active_table != table && state.table_filter_draft.is_some() {
+                    state.table_filter_draft =
+                        Some(state.table_filters.get(&table).cloned().unwrap_or_default());
+                }
                 state.active_table = table;
                 Task::none()
             }
@@ -1311,6 +1343,56 @@ impl App {
                 );
                 Task::none()
             }
+            Message::TableFiltersToggled => {
+                state.table_filter_draft = state.table_filter_draft.is_none().then(|| {
+                    state
+                        .table_filters
+                        .get(&state.active_table)
+                        .cloned()
+                        .unwrap_or_default()
+                });
+                Task::none()
+            }
+            Message::TableFilterChanged(change) => {
+                if let Some(filters) = &mut state.table_filter_draft {
+                    match change {
+                        TableFilterChange::Query(value) => filters.query = value,
+                        TableFilterChange::Selection(column, value) if value.is_empty() => {
+                            filters.selections.remove(column);
+                        }
+                        TableFilterChange::Selection(column, value) => {
+                            filters.selections.insert(column, value);
+                        }
+                        TableFilterChange::DateColumn(column) => filters.date_column = column,
+                        TableFilterChange::DateFrom(value) => filters.date_from = value,
+                        TableFilterChange::DateTo(value) => filters.date_to = value,
+                    }
+                }
+                Task::none()
+            }
+            Message::TableFiltersApplied => {
+                if let Some(filters) = &state.table_filter_draft {
+                    if let Ok((from, to)) = filters.date_range() {
+                        if from.is_none()
+                            && to.is_none()
+                            && filters.selections.is_empty()
+                            && filters.query.trim().is_empty()
+                        {
+                            state.table_filters.remove(&state.active_table);
+                        } else {
+                            state
+                                .table_filters
+                                .insert(state.active_table, filters.clone());
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TableFiltersReset => {
+                state.table_filters.remove(&state.active_table);
+                state.table_filter_draft = Some(TableFilters::default());
+                Task::none()
+            }
             Message::TableAddRow(table) => {
                 if state.table_read_error.is_some() {
                     return Task::none();
@@ -1332,6 +1414,12 @@ impl App {
                     cells,
                     files: Vec::new(),
                 });
+                if state.table_filters.remove(&table).is_some()
+                    && state.active_table == table
+                    && state.table_filter_draft.is_some()
+                {
+                    state.table_filter_draft = Some(TableFilters::default());
+                }
                 state.table_changed()
             }
             Message::TableRemoveRow(table, row_id) => {
@@ -1607,6 +1695,68 @@ mod tests {
             assert_eq!(app.table_rows[&table][0].id, first);
         }
         assert!(app.table_sorts.values().all(|sort| !sort.ascending));
+        assert!(!app.table_save_in_flight);
+        assert!(!app.table_dirty);
+    }
+
+    #[test]
+    fn filters_combine_date_metadata_and_choices_with_sorting() {
+        let mut app = app();
+        app.table_rows = table::decode_tables(
+            r#"{
+                "Flights":[
+                    {"cells":{"testDate":"2026-10-10","mission":"Inspection","state":"Готов к вылету","flightTime":"12"}},
+                    {"cells":{"testDate":"2026-10-01","mission":"Inspection","state":"Готов к вылету","flightTime":"2"}},
+                    {"cells":{"testDate":"2026-09-30","mission":"Inspection","state":"Готов к вылету","flightTime":"1"}},
+                    {"cells":{"testDate":"2026-10-02","mission":"Mapping","state":"Готов к вылету","flightTime":"3"}},
+                    {"cells":{"testDate":"2026-10-05","mission":"Inspection","state":"Уничтожен","flightTime":"5"}}
+                ],
+                "Missions":[{"cells":{"missionObjective":"Inspection"}},{"cells":{"missionObjective":"Mapping"}}]
+            }"#,
+        )
+        .unwrap()
+        .0;
+        let flights = TableId::Flights;
+        let missions = TableId::Missions;
+        let _ = App::update(&mut app, Message::TableFiltersToggled);
+        for change in [
+            TableFilterChange::Query("INSPECT".into()),
+            TableFilterChange::Selection("state", "Готов к вылету".into()),
+            TableFilterChange::DateFrom("2026-10-01".into()),
+            TableFilterChange::DateTo("2026-10-10".into()),
+        ] {
+            let _ = App::update(&mut app, Message::TableFilterChanged(change));
+        }
+        assert_eq!(app.visible_table_rows(flights).len(), 5);
+        let _ = App::update(&mut app, Message::TableFiltersApplied);
+        let _ = App::update(&mut app, Message::TableSortRequested(flights, "flightTime"));
+        {
+            let rows = app.visible_table_rows(flights);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].cells["flightTime"], "2");
+            assert_eq!(rows[1].cells["flightTime"], "12");
+        }
+        let _ = App::update(
+            &mut app,
+            Message::TableFilterChanged(TableFilterChange::DateFrom("2026-10-11".into())),
+        );
+        let _ = App::update(&mut app, Message::TableFiltersApplied);
+        assert_eq!(app.visible_table_rows(flights).len(), 2);
+
+        let _ = App::update(&mut app, Message::TableSelected(missions));
+        assert_eq!(app.visible_table_rows(missions).len(), 2);
+        let _ = App::update(&mut app, Message::TableFiltersReset);
+        let _ = App::update(&mut app, Message::TableSelected(flights));
+        assert_eq!(
+            app.table_filter_draft.as_ref().unwrap().date_from,
+            "2026-10-01"
+        );
+        let _ = App::update(&mut app, Message::TableFiltersToggled);
+        assert!(app.table_filter_draft.is_none());
+        assert_eq!(app.visible_table_rows(flights).len(), 2);
+        let _ = App::update(&mut app, Message::TableFiltersToggled);
+        let _ = App::update(&mut app, Message::TableFiltersReset);
+        assert_eq!(app.visible_table_rows(flights).len(), 5);
         assert!(!app.table_save_in_flight);
         assert!(!app.table_dirty);
     }

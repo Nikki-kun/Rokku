@@ -3761,9 +3761,10 @@ dependencies = [
 
 [[package]]
 name = "rokku"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
+ "chrono",
  "env_logger",
  "flightlog-core",
  "getrandom 0.3.4",
