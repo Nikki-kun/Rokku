@@ -51,6 +51,74 @@ pub struct TableRow {
     pub files: Vec<Attachment>,
 }
 
+#[derive(Debug)]
+pub struct TableSort {
+    pub column: &'static str,
+    pub ascending: bool,
+    positions: HashMap<RecordId, usize>,
+}
+
+impl TableSort {
+    pub fn new(
+        rows: &[TableRow],
+        column: &TableColumnSchema,
+        options: &[TableOption],
+        language: Language,
+        ascending: bool,
+    ) -> Self {
+        let labels: HashMap<_, _> = options
+            .iter()
+            .map(|option| (option.value.as_str(), option.label.as_str()))
+            .collect();
+        let mut keys: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let raw = row.cells.get(column.name).map_or("", String::as_str);
+                let label = labels
+                    .get(raw)
+                    .copied()
+                    .unwrap_or_else(|| column.fallback_label(raw, language));
+                let text = label.trim().to_lowercase();
+                let number = (column.column_type == TableColumnType::Number)
+                    .then(|| text.replace(',', ".").parse::<f64>().ok())
+                    .flatten()
+                    .filter(|number| number.is_finite());
+                (row.id, text, number)
+            })
+            .collect();
+        // ISO dates sort chronologically as text. Empty cells stay last in either direction.
+        keys.sort_by(|(_, left, left_number), (_, right, right_number)| {
+            let direction = |order: std::cmp::Ordering| {
+                if ascending {
+                    order
+                } else {
+                    order.reverse()
+                }
+            };
+            left.is_empty()
+                .cmp(&right.is_empty())
+                .then_with(|| match (left_number, right_number) {
+                    (Some(left), Some(right)) => direction(left.total_cmp(right)),
+                    (None, None) => direction(left.cmp(right)),
+                    _ => left_number.is_none().cmp(&right_number.is_none()),
+                })
+        });
+        Self {
+            column: column.name,
+            ascending,
+            positions: keys
+                .into_iter()
+                .enumerate()
+                .map(|(position, (id, _, _))| (id, position))
+                .collect(),
+        }
+    }
+
+    pub fn position(&self, id: RecordId) -> usize {
+        self.positions.get(&id).copied().unwrap_or(usize::MAX)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: RecordId,
@@ -543,6 +611,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sorting_uses_numeric_values_and_leaves_blanks_last() {
+        let column = FLIGHTS_COLUMNS
+            .iter()
+            .find(|column| column.name == "curbWeight")
+            .unwrap();
+        let rows: Vec<_> = ["12", "2,5", "", "-1", "unknown"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| TableRow {
+                id: RecordId(index as u128 + 1),
+                cells: [(column.name.to_owned(), value.to_owned())].into(),
+                files: Vec::new(),
+            })
+            .collect();
+        for (ascending, expected) in [
+            (true, [2, 1, 4, 0, 3]),
+            (false, [0, 1, 4, 2, 3]),
+        ] {
+            let sort = TableSort::new(&rows, column, &[], Language::English, ascending);
+            let positions: Vec<_> = rows.iter().map(|row| sort.position(row.id)).collect();
+            assert_eq!(positions, expected);
+        }
+    }
+
+    #[test]
     fn legacy_rows_and_paths_survive_migration_with_stable_ids() {
         let legacy = r#"{
             "Flights":[{"cells":{"mission":"Inspection","drone":"Duplicate"},"files":["test.ulg"]}],
@@ -625,6 +718,25 @@ mod tests {
 impl TableColumnSchema {
     pub fn label(&self, language: Language) -> &'static str {
         language.text(self.english_name, self.display_name)
+    }
+
+    pub fn choices(&self, tables: &TableRows, language: Language) -> Vec<TableOption> {
+        if let Some(table) = self.reference {
+            reference_options(tables, table, language)
+        } else {
+            self.options
+                .iter()
+                .map(|value| TableOption::aircraft_status(value, language))
+                .collect()
+        }
+    }
+
+    pub fn fallback_label<'a>(&self, value: &'a str, language: Language) -> &'a str {
+        if self.reference.is_some() && value.starts_with("id:") {
+            language.text("Missing record", "Запись отсутствует")
+        } else {
+            value
+        }
     }
 }
 

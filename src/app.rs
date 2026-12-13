@@ -10,7 +10,7 @@ use iced::{event, keyboard, mouse, window, Subscription, Task};
 use crate::chart_layout::{ChartLayout, ChartResize, SplitBounds, SplitPath, CHART_CARD_PADDING};
 use crate::config::{self, AppConfig, LocalProfile};
 use crate::language::{localized_format, Language};
-use crate::table::{self, Attachment, RecordId, TableOption, TableRows};
+use crate::table::{self, Attachment, RecordId, TableRows, TableSort};
 pub use crate::table::{table_schema, TableColumnType, TableFileManagerTarget, TableId, TableRow};
 use crate::ui::{
     charts_view, graph_builder_empty_view, loading_view, profile_view, settings_view, welcome_view,
@@ -106,6 +106,7 @@ pub enum Message {
     SettingsOpenConfigRequested,
     SettingsOpenConfigFinished(Result<(), String>),
     TableSelected(TableId),
+    TableSortRequested(TableId, &'static str),
     TableAddRow(TableId),
     TableRemoveRow(TableId, RecordId),
     TableCellChanged {
@@ -221,6 +222,7 @@ pub struct App {
     pub max_chart_points_input: String,
     pub active_table: TableId,
     pub table_rows: TableRows,
+    pub table_sorts: HashMap<TableId, TableSort>,
     pub table_read_error: Option<String>,
     pub table_save_error: Option<String>,
     table_dirty: bool,
@@ -289,10 +291,6 @@ impl App {
             .get_mut(&table)?
             .iter_mut()
             .find(|row| row.id == id)
-    }
-
-    pub fn table_reference_options(&self, table: TableId) -> Vec<TableOption> {
-        table::reference_options(&self.table_rows, table, self.settings.language)
     }
 
     pub fn theme(&self) -> iced::Theme {
@@ -650,6 +648,7 @@ impl App {
             max_chart_points_input,
             active_table: TableId::Flights,
             table_rows,
+            table_sorts: HashMap::new(),
             table_read_error,
             table_save_error: None,
             table_dirty,
@@ -1291,6 +1290,27 @@ impl App {
                 state.active_table = table;
                 Task::none()
             }
+            Message::TableSortRequested(table, name) => {
+                let Some(column) = table_schema(table)
+                    .columns
+                    .iter()
+                    .find(|column| column.name == name)
+                else {
+                    return Task::none();
+                };
+                let ascending = !state
+                    .table_sorts
+                    .get(&table)
+                    .is_some_and(|sort| sort.column == name && sort.ascending);
+                let rows = state.table_rows.get(&table).map_or(&[][..], Vec::as_slice);
+                let language = state.settings.language;
+                let choices = column.choices(&state.table_rows, language);
+                state.table_sorts.insert(
+                    table,
+                    TableSort::new(rows, column, &choices, language, ascending),
+                );
+                Task::none()
+            }
             Message::TableAddRow(table) => {
                 if state.table_read_error.is_some() {
                     return Task::none();
@@ -1549,6 +1569,46 @@ mod tests {
 
     fn app() -> App {
         App::with_settings(AppConfig::default(), None, Ok((TableRows::new(), false)))
+    }
+
+    #[test]
+    fn each_table_sorts_independently_without_reordering_stored_records() {
+        let mut app = app();
+        app.table_rows = table::decode_tables(
+            r#"{
+            "Flights":[
+                {"cells":{"mission":"Zebra"}},
+                {"cells":{"mission":"alfa"}}
+            ],
+            "Missions":[
+                {"id":"00000000000000000000000000000001","cells":{"missionObjective":"Zebra"}},
+                {"id":"00000000000000000000000000000002","cells":{"missionObjective":"alfa"}}
+            ],
+            "Drones":[
+                {"cells":{"factoryNumber":"Z-1"}},
+                {"cells":{"factoryNumber":"a-1"}}
+            ]
+        }"#,
+        )
+        .unwrap()
+        .0;
+
+        for (table, column) in [
+            (TableId::Flights, "mission"),
+            (TableId::Missions, "missionObjective"),
+            (TableId::Drones, "factoryNumber"),
+        ] {
+            let first = app.table_rows[&table][0].id;
+            let second = app.table_rows[&table][1].id;
+            let _ = App::update(&mut app, Message::TableSortRequested(table, column));
+            assert_eq!(app.table_sorts[&table].position(second), 0);
+            let _ = App::update(&mut app, Message::TableSortRequested(table, column));
+            assert_eq!(app.table_sorts[&table].position(first), 0);
+            assert_eq!(app.table_rows[&table][0].id, first);
+        }
+        assert!(app.table_sorts.values().all(|sort| !sort.ascending));
+        assert!(!app.table_save_in_flight);
+        assert!(!app.table_dirty);
     }
 
     #[test]

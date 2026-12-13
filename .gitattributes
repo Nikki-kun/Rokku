@@ -1,1 +1,2 @@
 /packaging/*.sh text eol=lf
+/packaging/*.desktop text eol=lf

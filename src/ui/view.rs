@@ -1,7 +1,7 @@
 use crate::language::{localized_format, Language};
 use iced::{
     widget::{
-        button, checkbox, column, pick_list, responsive, row, scrollable, text,
+        button, checkbox, column, keyed, pick_list, responsive, row, scrollable, text,
         text_input, tooltip, Column, Container, Scrollable, Space,
     },
     Alignment, Element, Length,
@@ -1312,6 +1312,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
         .get(&app.active_table)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let sort = app.table_sorts.get(&schema.id);
     let base_cell_width = |column_type| match column_type {
         TableColumnType::Number => 130.0,
         TableColumnType::Date => 140.0,
@@ -1348,18 +1349,19 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
     .align_y(Alignment::Center);
 
     for column in schema.columns {
-        let label = if column.required {
-            format!("{} *", column.label(app.settings.language))
-        } else {
-            column.label(app.settings.language).to_string()
+        let label = column.label(app.settings.language);
+        let required = if column.required { " *" } else { "" };
+        let arrow = match sort.filter(|sort| sort.column == column.name) {
+            Some(sort) if sort.ascending => " ↑",
+            Some(_) => " ↓",
+            None => "",
         };
         header_row = header_row.push(
-            Container::new(
-                text(label)
-                    .size(12)
-                    .style(|theme| themed_text(theme, TEXT_PRIMARY)),
-            )
-            .width(cell_width(column.column_type)),
+            button(text(format!("{label}{required}{arrow}")).size(12))
+                .on_press(Message::TableSortRequested(schema.id, column.name))
+                .style(button::secondary)
+                .padding([6, 8])
+                .width(cell_width(column.column_type)),
         );
     }
     header_row = header_row.push(
@@ -1388,17 +1390,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
         .columns
         .iter()
         .map(|column| {
-            let options = if !column.options.is_empty() {
-                column
-                    .options
-                    .iter()
-                    .map(|value| TableOption::aircraft_status(value, app.settings.language))
-                    .collect()
-            } else if let Some(reference_table) = column.reference {
-                app.table_reference_options(reference_table)
-            } else {
-                Vec::new()
-            };
+            let options = column.choices(&app.table_rows, app.settings.language);
             let indices: std::collections::HashMap<_, _> = options
                 .iter()
                 .enumerate()
@@ -1407,9 +1399,10 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
             (std::sync::Arc::<[TableOption]>::from(options), indices)
         })
         .collect();
-    let mut table_rows = Column::new().spacing(8);
+    let mut table_rows = keyed::Column::new().spacing(8);
     if active_rows.is_empty() {
         table_rows = table_rows.push(
+            (schema.id, None),
             Container::new(
                 text(app.settings.language.text(
                     "The table is empty. Click \"Add record\".",
@@ -1421,7 +1414,12 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
             .padding([10, 0]),
         );
     } else {
-        for (row_index, row_data) in active_rows.iter().enumerate() {
+        // Keep the displayed order while users edit a row.
+        let mut display_rows: Vec<_> = active_rows.iter().collect();
+        if let Some(sort) = sort {
+            display_rows.sort_by_key(|row| sort.position(row.id));
+        }
+        for (row_index, row_data) in display_rows.into_iter().enumerate() {
             let row_id = row_data.id;
             let mut data_row = row![Container::new(
                 text((row_index + 1).to_string())
@@ -1441,15 +1439,9 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                                 .get(&value)
                                 .map(|&index| options[index].clone())
                                 .unwrap_or_else(|| TableOption {
-                                    label: if column.reference.is_some() && value.starts_with("id:")
-                                    {
-                                        app.settings
-                                            .language
-                                            .text("Missing record", "Запись отсутствует")
-                                            .to_owned()
-                                    } else {
-                                        value.clone()
-                                    },
+                                    label: column
+                                        .fallback_label(&value, app.settings.language)
+                                        .to_owned(),
                                     value,
                                 })
                         });
@@ -1550,7 +1542,7 @@ fn editable_table(app: &App, viewport_width: f32) -> Element<'_, Message> {
                     }),
             );
 
-            table_rows = table_rows.push(data_row);
+            table_rows = table_rows.push((schema.id, Some(row_id)), data_row);
         }
     }
 
